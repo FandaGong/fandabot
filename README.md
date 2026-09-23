@@ -1001,3 +1001,33 @@ it might be wise to have some scouts at the start that just wander everywhere an
 3. my bot always runs into the wall if there is one just on the other side of the tile as the output portal. 
 4. my dragons like to circle around the same areas doing nothing. they should always be advancing and exploring, trying to take as much area as possible and constantly developing out. 
 5. i think the dragons should always split when it reaches 4, until the round is >450
+
+
+1. my bot still doesn't advance and explore enough. maybe leave at most 1 dragon behind for every 7x7 tiles to keep watch, but all other dragons have the sole purpose of advancing
+2. my dragons self kill when coming out of portals by going backwards into their own head, even when there is no wall directly in front of them.
+
+1. some smaller dragons aren't killing enemy big dragons for the sake of exploration. they should always kill if the dragon is four or more, 3 is situational, at the start yes, when low population no. 
+2. my dragons shouldn't be trying to walk across every tile, they should be trying to map out all the 7x7 areas available, with at most 1 dragon every few povs for pearl collecting. 
+3. my dragons should somewhat be trying to reach the ends of the map, if i spawn on the left, aim for the right, if i spawn in the middle, aim for the other middle, if i spawn in the corner, aim for the other corner, because the maps are always symmetrical. 
+
+looking good, my bot is winning much more matches now.
+
+1.  my bot often goes into portals and into a small enclosed area full of
+    pearls, while good bots take advantage of this and multiply quickly, my bot
+    is unable to coordinate well and swarms of dragons sent inside die from
+    cramming, all while the opponent takes control of the entire map. the
+    solution is to send in just one dragon if the entire enclosed area is
+    winthin field of view, and let that one dragon divide intelligently with the
+    minions quickly exiting the portal in an orderly manner, without trying to
+    collect pearls, and letting the farming dragon stay there to divide.
+2.  in endgame scenarios, i could have a snake game strategy, where my dragon
+    coils into the most optimal, repeating loop that just does the same thing
+    indefinitely. add a variable for this in case of genetic optimisation
+3.  small dragons at the start of battle still scout multiple at once int he
+    same direction. especially on maps where the opponent's location is
+    apparent, send more to that side. needs variable for genetic opmitisation.
+
+1. my bot fails to expand quick enough, often lingering around the start instead of going directly into enemey territory. 
+2. my bot fails to navigate 1 tile wide mazes with important portals (this is VERY important)
+3. sometimes my bot goes into enemey territory but there is nothing to take there and the pearls were below all along, leading to a massive lead for the opponent and a loss.
+
