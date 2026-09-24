@@ -1031,3 +1031,7 @@ looking good, my bot is winning much more matches now.
 2. my bot fails to navigate 1 tile wide mazes with important portals (this is VERY important)
 3. sometimes my bot goes into enemey territory but there is nothing to take there and the pearls were below all along, leading to a massive lead for the opponent and a loss.
 
+there are still dragons lingering around at the spawn, for example, in a longer map with both players spawning at the two ends left and right, I still see dragons lingering around the spawn instead of going straight to the middle, especially since the dragons can see a 7x7 vision  of walls at the start.
+new update for sonar
+
+dragons should prioritize area occupied , since pearls spawn all across the map.
