@@ -1119,3 +1119,24 @@ somehow the bot before your last changes did better than the new one. maybe foll
 1. it seems like it is too risky to sacrifice dragons for an emperor dragon, oftentimes it dies and i just lose from that. maybe only do that if they vastly outnumber me, the rounds are nearing 500 and it is the only risky way for me to win. that is for normal maps. for enclosed and player separated maps, the sacrifices should always happen IF they are next to the dragon. .what do you think?
 2. 
 
+1. in one battle, my longest dragon still managed to ram into itself and die. this is very important and NEEDS to be fixed. 
+2. my small dragons are too afraid of enemy dragons when they should be conquering area and pearls, this is seen clearly in the small and big maps where area control for pearls is key. in the big maps i simply do not have enough area control because my small dragons stick too close together and dont spread out enough, or are too afraid. 
+3. the bombardment strategy should only be used when i have a SIGNIFICANT advantage. 
+4. in one specific map, my dragons find a pearl cluster in the middle of a grid of portals, and just cycle around the portals killing each other while the enemy takes control of the entire map. top bots use the middle cluster to their advantage instead of just killing themselves, by collecting pearls without dying and then safely going out of the grid walls and taking over the rest of the map. 
+5. no matter what, my dragons shouldn't just kill themselves and end up with an elimination in isolated maze maps
+
+1. small dragons should still kamikaze if the other dragon is much longer or could split, for example 2 vs 4 length 
+2. on non-isolated maps, my dragons should unconditionally split when reaching length 4 to utterly overwhelm the opponent and deny them of havign a long dragon at all. would this work? the thinking and teamwork required for the small dragons would have to be very good. 
+3. on non isolated maps, my dragons simply dont take area and pearls as fast as the opponent. the opponent's dragons go in one overall direction while collecting some pearls along the way, making sure the area control is prioritised. because once the area is taken and full of dragon sides, it is hard to take back. 
+4. in the map with a grid of portals in the middle surrounded by walls, my dragons should still go into the different portals and explore, its just they have to maintain outside control at the same time, so maybe only sne din one or two dragons. goal of the game is to starve the opponent of pearls, and you do that by taking all the areas where pearls spawn, in some maps this is inside the mazes or portal jumbles, in other maps it is the entire map, and in some small maps its just in the middle and in veins.
+
+one strategy used by top teams to evade death in long dragons is to split into a length 2 dragon and a n-2 dragon when there is an unavoidable obstacle or targeted assassination in the way
+
+1. my dragons shouldn't be scared of portals, and they need to navigate well within mazes with the strategies we talked about before
+2. my dragons should still use the kamikaze technique on isolated maps and aim for a long dragon
+3. the infinite split technique simply doesnt work on the open maps because there is a max of 64 dragons and the opponent has 64 longer dragons that take up much more area. 
+4. my dragons need to effectively organise themselves, i mean that they should be multitasking and splitting roles instead of just aiming for one thing at a time. for example, in a small map, my dragons all went for some pearls with no enemy nearby when that could have been just done by one dragon. 
+
+this is so frustrating, my dragons always lose becuase of some strategy that i can easily see.
+
+based on everything we have talked about, can you come up with an innovative solution to he game itself? Basically, we want human like intelligence played from my bot, within the maximum runtime of 25ms. for all the weights, they should be scaled depending on what the bot sees from the map,  sot hat the bot is adaptable. what strategies do you think? the bot should be adaptive and not be completely map specific, so that even if there was a very bizarre map it would work. maybe implement more macro and micro balance with global 'birds-eye-view' strategy and intelligence?
