@@ -1057,3 +1057,16 @@ there are still dragons lingering around at the spawn, for example, in a longer 
 new update for sonar
 
 dragons should prioritize area occupied , since pearls spawn all across the map.
+
+help me make my bot indestructible, my dragons should not move mindlessly over the same areas or stupidly crash into walls. their main goal is to be greedy, to expand as much as possible and to collect pearls and divide as much as possible.
+
+1. entering a portal from another way can spawn in the opposite direction of a maze, which leads to more area. dragons shouldnt always avoid going back into portals unconditionally. in one map, my dragons aoivded the portal and always crashed into  the wall, eliminating all the dragons by itself
+2. small dragons should work together to trap their big dragons and kill them during the endgame
+3. on a massive map where dragons cant really communicate to each other, its better to save up on long dragons early, since their scouts cant find them anyway. 
+4. if an enemy takes control of a large area of space, it is good to get small dragons (2 or 3)to attempt to bomb and break through the enemy and take control of that space for ourselves. 
+5. the moment i have a significantly greater amount of dragons than the enemy, the bot could try to trap and bomb the enemy and exponentially decrease their pearl collecting ability. 
+6. should always try go into portals especially at the start of the game, but make sure not to cram inside the portal or go in even if the portal is bad and leads straight to a trap
+
+1. the dragons should make sure they absolutely do not entire spaces where they are guanrenteed to die, taking into consideration the fact they they will grow when eating pearls inside that space. 
+2. the dragons should split more especially at the start, immediately when they reach length 4. they should unconditionally split until around round 400 at least. 
+3. the dragons still often crash into walls. 
