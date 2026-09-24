@@ -1114,3 +1114,8 @@ even non emporer long dragons like to just go into itself and die
 in a maze map towards the end my dragons just sacrifice themselves even though the emperor dragon cant reach them. in these types of maze maps where reaching the enemy or vice versa is hard,
 one minion could have destroyed the opponent's longest dragon but didn't, causing my bot to lose the match.
 somehow the bot before your last changes did better than the new one. maybe follow the example of the old one and fix the problems?
+
+
+1. it seems like it is too risky to sacrifice dragons for an emperor dragon, oftentimes it dies and i just lose from that. maybe only do that if they vastly outnumber me, the rounds are nearing 500 and it is the only risky way for me to win. that is for normal maps. for enclosed and player separated maps, the sacrifices should always happen IF they are next to the dragon. .what do you think?
+2. 
+
