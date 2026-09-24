@@ -1070,3 +1070,47 @@ help me make my bot indestructible, my dragons should not move mindlessly over t
 1. the dragons should make sure they absolutely do not entire spaces where they are guanrenteed to die, taking into consideration the fact they they will grow when eating pearls inside that space. 
 2. the dragons should split more especially at the start, immediately when they reach length 4. they should unconditionally split until around round 400 at least. 
 3. the dragons still often crash into walls. 
+
+expansion is important, but dragons should still eat pearls that it pass by while still going in the overally same direction.
+dragons still cant navigate correctly inside of portals, and especially when there are a whole jumble of portals next to each other, they get confused, and eventually bump into walls or each other until all dragons are dead. there needs to be a protocol to let all dragons know where the exit portal is and allow them to leave to explore more.
+in massive 64x64 open maps, it is often the longest (largest) dragon that wins. Instead of having multiple long dragons trying not to die, just have around 5 long dragons protected by many many length 2 minions that target and kill opponent dragons while protecting our own big dragons.
+
+the titans shouldn't be assigned at the start, but assigned randomly at the end to the longest dragons, and they shouldn't be dying.
+remember, until round 400, there shouldn't be a single dragon that is above or equal to length 4 and not splitted.
+when my bot has a large pearl advantage, it should try to bombard and quickly invade the enemy and take more territory.
+basically my dragons should expand and conquer as quick as possible the entire length of the game, until the round > 400
+
+my bot still struggles in complex maze maps wixed with multiple portals, how would i fix that? my dragons often still crash into walls or split badly.
+i see top bots use a technique where longer dragons that are going into a 1 way tunnel split into a long dragon and a length 2 dragon, with the longer dragon going back out and the 2 length dragon sacrificed to the wall. this lets them claim good pearl amounts.
+i the completely isolated maps, top bots don't have multiple titan dragons, just one. my bot currently doesnt do that.
+
+1. in a maze of portals, my dragons aren't sensitive to the other side of the portal, and often crash straight into another dragon on the other side. 
+2. my dragons simply don't make the longest surviving dragon in massive 64x64 maps whereas my opponents do. help me solve this. 
+3. in maps where players dont ever meet, or in extremely safe areas, it is probably better to just have one massive dragon collect pearls all on its own while the other small dragons do their own thing. 
+4. my dragons need to be more willing to explore and go into portals, many times there are lots of pearls there. 
+5. my length 4-5 dragons at the start of the game sometimes just don't divide and quickly lose footiing and therefore lose the match. 
+6. my dragons don't prioritise important areas enough, pearls dont spawn evenly across the map, but i still have a bunch of dragons scouting at nothing in the back when they should be all swarming to the areas with the most pearls spawning. 
+7. small dragons should always trade for big enemy ones, especially when there are teammates near to collect the dropped pearls
+
+the emporer dragon situation should only be used in isolated maps where the emporer is absolutely safe. in a test run just then, the emporer dragon just died with not enough scouts.
+dragons should always split when before at least round 400.
+the dragons still wander around areas with no pearls
+the dragons shouldnt be too afraid of enemy dragons
+
+in one match where i was about to win, the emperor dragon just rammed into itself and died.
+my draons still aren't going into portals
+small holes with pearls inside that the dragon calculates as lethal are actually survivable if the dragons utilise the splitting technique
+dragons should somewhat be trying to reach the center of the map at the very start, but i dont really know. oftentimes in small maps my dragons just start scouting in the wrong direction while the enemy does the right direction, and lose to occupation area.
+the map should be kind of mapped out so that no silly head to head accidents happen in 1 block wide mazes.
+
+
+
+1. in portal heavy maps, my dragons often just bump into each other and die without the enemy doing anything
+2. my longest dragon just died again in a test match by cornering itself into a wall and touching the wall. 
+3. on a specific map with pearls in the center and a landscape ratio, with teams spawning on both shorter ends, my bot always loses because it does not reach the middle fast enough, it always scans the surrounding first but its already too late. this seems more like a map issue than not having a robust bot. what should be done about this?
+
+4. my emperor dragon goes directly into a one block wall and dies by trapping itself.
+even non emporer long dragons like to just go into itself and die
+in a maze map towards the end my dragons just sacrifice themselves even though the emperor dragon cant reach them. in these types of maze maps where reaching the enemy or vice versa is hard,
+one minion could have destroyed the opponent's longest dragon but didn't, causing my bot to lose the match.
+somehow the bot before your last changes did better than the new one. maybe follow the example of the old one and fix the problems?
