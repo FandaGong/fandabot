@@ -44,29 +44,29 @@ struct Profile {
     int split_len_small = 4;   // fewer than 10 dragons
     int split_len_mid = 6;     // 10..23 dragons
     int split_len_large = 8;   // 24+ dragons
-    int max_units = 42;
-    int split_until_round = 425;
+    int max_units = 38;
+    int split_until_round = 439;
 
     // Combat.
     bool kamikaze = true;              // short dragons may trade themselves for enemy heads
     int kamikaze_min_units = 1;        // ...but only while the team has at least this many dragons
     double head_contact_penalty = 0;   // cost of ending next to an enemy head (h2h risk)
-    double head_near_fraction = 0.0;   // fraction of that cost for ending two steps away
+    double head_near_fraction = 0.1778;   // fraction of that cost for ending two steps away
     int head_contact_min_len = 4;      // shorter dragons are hunters and ignore the penalty
     bool evasion_split = true;         // split (standing still) when an enemy head is adjacent
 
     // Multipliers on the general engine's score terms.
-    double center_rush = 1.0;
-    double lane = 1.0;
-    double spawner_pull = 1.0;
-    double pearl_pull = 1.0;
-    double portal_pull = 1.0;
-    double barren_repel = 1.0;
+    double center_rush = 1.083;
+    double lane = 1.269;
+    double spawner_pull = 1.208;
+    double pearl_pull = 1.026;
+    double portal_pull = 1.022;
+    double barren_repel = 1.085;
 
     // Map-knowledge planner (only active once the map is identified).
-    double plan_weight = 0.0;          // score per BFS step of progress toward the target
+    double plan_weight = 0;          // score per BFS step of progress toward the target
     double fountain_bias = 0.0;        // extra value per unit spawn rate (fast-respawning tiles)
-    double enemy_side_value = 1.0;     // value multiplier for tiles the enemy reaches first
+    double enemy_side_value = 0.9319;     // value multiplier for tiles the enemy reaches first
 
     // Dead-end corridors: enter when the corridor holds at least this many
     // expected pearls, eat them, then split at the end so the child (the rear
@@ -217,6 +217,10 @@ public:
 
     Profile const& profile() const { return *profile_; }
     bool map_known() const { return state_ == State::Known; }
+    // True only once this exact map (maps/ file name) has been identified.
+    bool on_map(char const* key) const {
+        return state_ == State::Known && std::strcmp(map_.info->key, key) == 0;
+    }
     bool just_identified() const { return just_identified_; }
     // True on the turn a previously identified map was contradicted: any
     // knowledge preloaded from it should be discarded.
@@ -258,11 +262,13 @@ public:
         bool const hunter = ct.get_length() < profile_->head_contact_min_len &&
                             ct.get_unit_count() >= profile_->kamikaze_min_units;
         if (profile_->head_contact_penalty > 0 && !hunter) {
+            // (Scaling by length lost Trophy 87 rounds vs a win: keep it flat.)
+            double const pen = profile_->head_contact_penalty;
             for (Position const& e : enemy_heads_) {
                 if (adjacent(land, e)) {
-                    bonus -= profile_->head_contact_penalty;
+                    bonus -= pen;
                 } else if (profile_->head_near_fraction > 0 && within_two(land, e)) {
-                    bonus -= profile_->head_contact_penalty * profile_->head_near_fraction;
+                    bonus -= pen * profile_->head_near_fraction;
                 }
             }
         }

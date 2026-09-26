@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Idle-time genetic tuning of my_bot's live numeric knobs, safe to run beside the studio.
+
+Knobs are discovered from the source, so only values the bot actually reads are tuned:
+  - HyperParams fields in my_bot/params.hpp that main.cpp reads (g_params.<name>)
+  - numeric defaults of `struct Profile` in my_bot/map_strategy.hpp (inherited by every map
+    profile unless it overrides them)
+
+Fitness is exact, not noisy: each candidate plays the CURRENT bot on every map from both sides
+with fixed seeds (local games are deterministic), scored wins - losses. Candidates never touch
+my_bot/; they live in studio_runs/evolve/. When my_bot's code changes (a Claude change is kept
+or reverted), the population restarts from the new code.
+
+    python3 tools/evolve.py --minutes 30     # standalone
+    python3 tools/evolve.py --status
+"""
+import argparse
+import glob
+import hashlib
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BOT = os.path.join(ROOT, "my_bot")
+WORK = os.path.join(ROOT, "studio_runs", "evolve")
+STATE = os.path.join(WORK, "state.json")
+SEEDS = (101,)
+POP = 8
+JUNK = shutil.ignore_patterns(".unswbc-build", ".DS_Store", "*.bak")
+# Knobs that default to 0 (feature off in the general profile) need a scale to search;
+# these come from the values the map profiles use.
+ZERO_BOUNDS = {"head_contact_penalty": (0.0, 12000.0), "head_near_fraction": (0.0, 0.6),
+               "plan_weight": (0.0, 700.0)}
+FIELD = re.compile(r"^(\s*)(int|double)\s+([a-z_0-9]+)\s*=\s*(-?[0-9.]+)\s*;", re.M)
+
+
+def code_hash(bot):
+    h = hashlib.sha1()
+    for p in sorted(glob.glob(os.path.join(bot, "*.[ch]pp"))):
+        h.update(re.sub(r"\s+", "", open(p).read()).encode())
+    return h.hexdigest()[:16]
+
+
+def discover(bot):
+    """[(file, name, type, value, lo, hi)] for every live numeric knob."""
+    main = open(os.path.join(bot, "main.cpp")).read()
+    src = "".join(open(p).read() for p in glob.glob(os.path.join(bot, "*.[ch]pp")))
+    knobs = []
+    params = os.path.join(bot, "params.hpp")
+    if os.path.exists(params):
+        for _, typ, name, val in FIELD.findall(open(params).read()):
+            if re.search(rf"g_params\.{name}\b", main):
+                knobs.append(("params.hpp", name, typ, float(val)))
+    ms = open(os.path.join(bot, "map_strategy.hpp")).read()
+    block = re.search(r"struct Profile \{(.*?)\n\};", ms, re.S)
+    if block:
+        for _, typ, name, val in FIELD.findall(block.group(1)):
+            if len(re.findall(rf"\b{name}\b", src)) > 1:  # read somewhere besides its definition
+                knobs.append(("map_strategy.hpp", name, typ, float(val)))
+    out = []
+    for f, name, typ, v in knobs:
+        if v == 0:
+            if name not in ZERO_BOUNDS:
+                continue
+            lo, hi = ZERO_BOUNDS[name]
+        else:
+            lo, hi = sorted((v * 0.5, v * 1.5)) if typ == "double" else sorted((v * 0.7, v * 1.3))
+            if typ == "int":
+                lo, hi = min(lo, v - 1), max(hi, v + 1)
+            if "round" in name:  # games last 500 rounds
+                hi = min(hi, 500)
+        out.append((f, name, typ, v, lo, hi))
+    return out
+
+
+def fmt(typ, v):
+    return str(int(round(v))) if typ == "int" else f"{v:.4g}"
+
+
+def apply(bot, knobs, genome):
+    """Write genome values into a bot copy (only the knob definitions change)."""
+    by_file = {}
+    for f, name, typ, *_ in knobs:
+        if name in genome:
+            by_file.setdefault(f, []).append((name, typ))
+    for f, items in by_file.items():
+        path = os.path.join(bot, f)
+        text = open(path).read()
+        for name, typ in items:
+            text = re.sub(rf"^(\s*)(int|double)(\s+){name}(\s*)=(\s*)-?[0-9.]+(\s*);",
+                          lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}{name}{m.group(4)}={m.group(5)}"
+                                    f"{fmt(typ, genome[name])}{m.group(6)};",
+                          text, count=1, flags=re.M)
+        with open(path, "w") as fh:
+            fh.write(text)
+
+
+class Evolver:
+    def __init__(self, log=print, jobs=None):
+        self.log = log
+        self.jobs = jobs or max(1, (os.cpu_count() or 2) - 1)
+        os.makedirs(WORK, exist_ok=True)
+        self.st = self._load()
+
+    def _load(self):
+        try:
+            return json.load(open(STATE))
+        except (OSError, ValueError):
+            return {}
+
+    def save(self):
+        json.dump(self.st, open(STATE, "w"), indent=1)
+
+    def _sync(self):
+        """(Re)start the population whenever my_bot's code has changed."""
+        h = code_hash(BOT)
+        if self.st.get("base") == h:
+            return
+        knobs = discover(BOT)
+        self.st = {"base": h, "knobs": knobs, "evaluated": [], "gen": 0}
+        ref = os.path.join(WORK, "reference")
+        shutil.rmtree(ref, ignore_errors=True)
+        shutil.copytree(BOT, ref, ignore=JUNK)
+        self.save()
+        self.log(f"  [evolve] new base code; tuning {len(knobs)} live knobs: "
+                 + ", ".join(k[1] for k in knobs))
+
+    def _next_genome(self):
+        knobs = self.st["knobs"]
+        base = {k[1]: k[3] for k in knobs}
+        ev = sorted((e for e in self.st["evaluated"] if not e.get("failed_validation")), key=lambda e: -e["fitness"])
+        gen = len(ev) // POP
+        sigma = max(0.25, 1.0 - 0.1 * gen)
+        if len(ev) < 2 or random.random() < 0.3:
+            parent = ev[0]["genome"] if ev and ev[0]["fitness"] > 0 else base
+            child = dict(parent)
+        else:  # tournament + BLX-alpha crossover among the best
+            top = ev[:max(2, min(len(ev), POP))]
+            pa, pb = (max(random.sample(top, min(3, len(top))), key=lambda e: e["fitness"])["genome"]
+                      for _ in range(2))
+            child = {}
+            for _, name, _, _, lo, hi in knobs:
+                a, b = pa.get(name, base[name]), pb.get(name, base[name])
+                d = abs(a - b)
+                child[name] = min(hi, max(lo, random.uniform(min(a, b) - 0.15 * d, max(a, b) + 0.15 * d)))
+        for _, name, typ, _, lo, hi in random.sample(knobs, k=min(len(knobs), random.randint(2, 4))):
+            v = child.get(name, base[name]) + random.gauss(0, sigma * (hi - lo) / 6)
+            child[name] = min(hi, max(lo, v))
+        return {k: (round(v) if next(kk[2] for kk in knobs if kk[1] == k) == "int" else round(v, 4))
+                for k, v in child.items()}
+
+    def _score(self, knobs, genome, seeds):
+        """Play genome vs the reference (current bot) on every map, both sides. Returns results."""
+        cand = os.path.join(WORK, "candidate")
+        ref = os.path.join(WORK, "reference")
+        shutil.rmtree(cand, ignore_errors=True)
+        shutil.copytree(BOT, cand, ignore=JUNK)
+        apply(cand, knobs, genome)
+        maps = sorted(glob.glob(os.path.join(ROOT, "maps", "*.map")))
+        for b in (cand, ref):
+            subprocess.run(["unswbc", "run", "--no-replay", maps[0], b, b], cwd=ROOT, capture_output=True, timeout=600)
+
+        def play(t):
+            mp, seed, cand_is_a = t
+            bots = [cand, ref] if cand_is_a else [ref, cand]
+            r = subprocess.run(["unswbc", "run", "--no-replay", "--seed", str(seed), mp, *bots],
+                               cwd=ROOT, capture_output=True, text=True, timeout=900)
+            w = re.search(r"team (A|B) wins", r.stdout + r.stderr)
+            return 0 if not w else (1 if (w.group(1) == "A") == cand_is_a else -1)
+
+        tasks = [(m, s, side) for m in maps for s in seeds for side in (True, False)]
+        with ThreadPoolExecutor(self.jobs) as ex:
+            return list(ex.map(play, tasks))
+
+    def step(self):
+        """Evaluate one new candidate (~35 s on 12 cores). Returns its fitness."""
+        self._sync()
+        knobs = self.st["knobs"]
+        if not knobs:
+            return None
+        genome = self._next_genome()
+        res = self._score(knobs, genome, SEEDS)
+        fit = sum(res)
+        entry = {"genome": genome, "fitness": fit, "games": len(res),
+                 "w": res.count(1), "l": res.count(-1), "at": time.time()}
+        self._sync()  # base may have changed while we played; then this result is stale
+        if self.st.get("base") == code_hash(BOT) and self.st["knobs"] == knobs:
+            self.st["evaluated"].append(entry)
+            self.save()
+            best = self.best()
+            self.log(f"  [evolve] candidate {len(self.st['evaluated'])}: W{entry['w']} L{entry['l']} vs current bot "
+                     f"(best so far {best['fitness']:+d})")
+        return fit
+
+    def run_until(self, deadline, est=90):
+        while time.time() + est < deadline:
+            t = time.time()
+            self.step()
+            est = max(30, time.time() - t)
+        rest = deadline - time.time()
+        if rest > 0:
+            time.sleep(rest)
+
+    def best(self):
+        ev = [e for e in self.st.get("evaluated") or [] if not e.get("failed_validation")]
+        return max(ev, key=lambda e: e["fitness"]) if ev else None
+
+    def champion(self, min_fitness):
+        """The best candidate for the current code if it beat the current bot by min_fitness."""
+        self._sync()
+        b = self.best()
+        return (b, self.st["knobs"]) if b and b["fitness"] >= min_fitness else (None, None)
+
+    def validate(self, genome, knobs, seeds=(202, 303)):
+        """Re-test a champion on fresh seeds it was never selected on (guards against lucky picks)."""
+        res = self._score(knobs, genome, seeds)
+        return res.count(1), res.count(-1)
+
+    def adopted(self):
+        """Forget the population after its champion becomes the bot (the code hash changes anyway)."""
+        self.st = {}
+        self.save()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--minutes", type=float, default=0)
+    ap.add_argument("--status", action="store_true")
+    a = ap.parse_args()
+    ev = Evolver()
+    if a.status or not a.minutes:
+        ev._sync()
+        b = ev.best()
+        print(f"{len(ev.st.get('evaluated', []))} candidates evaluated; best: {b and b['fitness']} "
+              f"{b and b['genome']}")
+        return
+    ev.run_until(time.time() + a.minutes * 60)
+
+
+if __name__ == "__main__":
+    main()

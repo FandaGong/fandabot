@@ -12,7 +12,6 @@
 // Kept outside the sandbox block so sandbox rewrites don't drop it.
 static mapstrat::Strategist g_strat;
 
-// === LOCAL_AI_SANDBOX_START ===
 namespace {
 
 using namespace unswbc;
@@ -346,6 +345,44 @@ SpaceEvaluation evaluate_space_safety(Controller const& ct, Position start, Dire
     return result;
 }
 
+// Walks a one-wide dead end from its first tile, ignoring dragons, and reports
+// the pearls lying in it now and whether any other dragon is already inside.
+// A second dragon in the same pit is a conga line: the leader eats the pearls
+// and dies at the end, the followers can't turn round (Trauma/Stronghold
+// (12,14) deaths). is_pit is false if the tube branches or reaches a portal.
+struct PitScan {
+    bool is_pit = false;
+    bool occupied = false;
+    int pearls = 0;
+};
+
+PitScan scan_pit(Controller const& ct, Position start, Direction move_dir, int my_id) {
+    PitScan r;
+    Position curr = start;
+    Direction cur_dir = move_dir;
+    for (int depth = 0; depth < 40; ++depth) {
+        Tile const* t = ct.get_tile(curr);
+        if (!t) return r;
+        DragonPart const* dp = t->get_dragon();
+        if (dp && dp->get_id() != my_id) r.occupied = true;
+        if (t->has_pearl()) r.pearls++;
+        int exits = 0;
+        Direction next_dir = cur_dir;
+        for (Direction d : {cur_dir, cur_dir.get_left(), cur_dir.get_right()}) {
+            if (g_macro.is_kelp(curr, d) || !t->get_edge(d).is_passable()) continue;
+            if (t->get_edge(d).is_portal()) return r;
+            exits++;
+            next_dir = d;
+        }
+        if (exits == 0) { r.is_pit = true; return r; }
+        if (exits > 1) return r;
+        curr = curr.add_dir(next_dir);
+        cur_dir = next_dir;
+    }
+    return r;
+}
+
+
 // ---------------------------------------------------------------------------
 // 64-Bit Sonar Encoding Protocol
 // ---------------------------------------------------------------------------
@@ -619,7 +656,22 @@ int main() {
         else if (my_units >= 10) required_split_len = P.split_len_mid;
 
         bool const is_isolated_king = (g_macro.isolated_map_confirmed && round >= 380 && my_id == lowest_friendly_id);
-        bool const allow_split = (!is_isolated_king && my_units < P.max_units && round <= P.split_until_round);
+        // Crowding gate: a child born into a pocket already full of our own
+        // dragons just boxes itself (and its siblings) in against the kelp.
+        // Once expansion is under way, hold the split and keep growing until
+        // the parent has moved somewhere with room (opp spreads heads wider).
+        // Stronghold only: its kelp pockets are where this pays (c24).
+        bool crowded = false;
+        if (g_strat.on_map("stronghold") && my_units >= 10) {
+            int heads_near = 0, parts_near_tail = 0;
+            for (const auto& a : allies) {
+                if (a.is_head && torus_dist(head_pos.x, head_pos.y, a.pos.x, a.pos.y, map_w, map_h) <= 3) heads_near++;
+                if (my_tail_pos.x != -1 && torus_dist(my_tail_pos.x, my_tail_pos.y, a.pos.x, a.pos.y, map_w, map_h) <= 2) parts_near_tail++;
+            }
+            crowded = (2 * heads_near + parts_near_tail >= 6);
+        }
+
+        bool const allow_split = (!is_isolated_king && !crowded && my_units < P.max_units && round <= P.split_until_round);
 
         if (allow_split && my_len >= required_split_len && ct.can_split(2)) {
             ct.do_split(2);
@@ -692,6 +744,63 @@ int main() {
                 if (sprint_killed) break;
             }
             if (sprint_killed) continue;
+        }
+
+        // -------------------------------------------------------------------
+        // 5b. Up-Trade Strike (copied from top-ladder opp: it trades any head
+        // that is longer than the attacker, sprinting 2 steps when it has the
+        // segment to pay). Enemy lengths are counted from visible parts, so
+        // they are lower bounds and the trade is never worse than even. Only
+        // expendable dragons strike: a long one is likely our champion.
+        // -------------------------------------------------------------------
+        if (g_strat.may_trade(ct) && my_len >= 2 && my_len <= 5 && !enemies.empty()) {
+            std::vector<std::pair<int, int>> elen;  // (id, visible parts)
+            for (auto const& e : enemies) {
+                bool found = false;
+                for (auto& p : elen) if (p.first == e.id) { p.second++; found = true; break; }
+                if (!found) elen.push_back({e.id, 1});
+            }
+            // Only real up-trades on a dragon that matters for the longest
+            // margin: small-for-small trades just burn our growth (Autarky).
+            auto vis_len = [&](int id) {
+                for (auto const& p : elen) if (p.first == id) return p.second >= 5 ? p.second : 0;
+                return 0;
+            };
+            std::vector<Direction> strike;
+            int strike_gain = 1;
+            for (Direction d1 : Direction::get_direction_list()) {
+                if (d1 == current_facing.get_opposite()) continue;
+                if (cur_head_tile && !cur_head_tile->get_edge(d1).is_passable()) continue;
+                if (cur_head_tile && cur_head_tile->get_edge(d1).is_portal()) continue;
+                if (g_macro.is_kelp(head_pos, d1)) continue;
+                Position step1 = head_pos.add_dir(d1);
+                Tile const* t1 = ct.get_tile(step1);
+                if (!t1) continue;
+                if (DragonPart const* occ = t1->get_dragon()) {
+                    if (occ->get_team() != ct.get_team() && occ->is_head()) {
+                        int gain = vis_len(occ->get_id()) - my_len;
+                        if (gain > strike_gain) { strike_gain = gain; strike = {d1}; }
+                    }
+                    continue;
+                }
+                if (my_len < 3) continue;  // the extra step costs a segment
+                for (Direction d2 : Direction::get_direction_list()) {
+                    if (d2 == d1.get_opposite()) continue;
+                    if (!t1->get_edge(d2).is_passable() || t1->get_edge(d2).is_portal()) continue;
+                    if (g_macro.is_kelp(step1, d2)) continue;
+                    Tile const* t2 = ct.get_tile(step1.add_dir(d2));
+                    DragonPart const* occ = t2 ? t2->get_dragon() : nullptr;
+                    if (!occ || occ->get_team() == ct.get_team() || !occ->is_head()) continue;
+                    int gain = vis_len(occ->get_id()) - my_len;
+                    if (gain > strike_gain) { strike_gain = gain; strike = {d1, d2}; }
+                }
+            }
+            if (!strike.empty()) {
+                if (strike.size() == 1) ct.make_move(strike[0]);
+                else ct.make_moves(strike);
+                unswbc::end_turn();
+                continue;
+            }
         }
 
         // -------------------------------------------------------------------
@@ -800,9 +909,17 @@ int main() {
                     // Already inside a corridor: finish the job.
                     double const need = non_portal_exits_now <= 1 ? 1.0 : P.pit_harvest_min_pearls;
                     pit_harvest = g_strat.pit_pearls(head_pos, dir) >= need;
+                    // Deciding to enter (not already inside): only an empty pit,
+                    // and only if the pearls lying in it now bring us to 4 so we
+                    // can split out at the end instead of dying there.
+                    if (pit_harvest && non_portal_exits_now > 1) {
+                        PitScan const pit = scan_pit(ct, nxt, dir, my_id);
+                        if (pit.is_pit && (pit.occupied || my_len + pit.pearls < 4)) pit_harvest = false;
+                    }
                 }
                 if (safety.is_cul_de_sac && !pit_harvest) {
                     bool can_probe = (my_len <= 4 && (my_len + safety.pearls_inside >= 4) && ct.get_unit_count() < game.get_unit_limit() - 2);
+                    if (can_probe && scan_pit(ct, nxt, dir, my_id).occupied) can_probe = false;
                     if (!can_probe) {
                         moves[i].is_hard_invalid = true;
                         continue;
@@ -1024,6 +1141,28 @@ int main() {
             }
         }
 
+        // Last Resort: fully trapped, every move is fatal. Blindly holding our
+        // facing often rammed an allied head and killed two of ours (h2h deaths
+        // with no enemy near). Die on an enemy head if one touches us, else on
+        // anything that is not a friendly head.
+        if (!best) {
+            int best_rank = -2;
+            for (size_t i = 0; i < 4; ++i) {
+                Direction d = dir_list[i];
+                if (d == current_facing.get_opposite()) continue;
+                int rank = 0;
+                Tile const* t = ct.get_tile(head_pos.add_dir(d));
+                DragonPart const* occ = t ? t->get_dragon() : nullptr;
+                bool blocked = (cur_head_tile && !cur_head_tile->get_edge(d).is_passable()) || g_macro.is_kelp(head_pos, d);
+                if (!blocked && occ && occ->is_head()) rank = (occ->get_team() == ct.get_team()) ? -1 : 2;
+                else if (!blocked && !occ) rank = 1;
+                if (rank > best_rank) {
+                    best_rank = rank;
+                    best = &moves[i];
+                }
+            }
+        }
+
         Direction final_dir = best ? best->dir : current_facing;
 
         if (cur_head_tile && cur_head_tile->get_edge(final_dir).is_portal()) {
@@ -1067,73 +1206,3 @@ int main() {
 
     return 0;
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-// === LOCAL_AI_SANDBOX_END ===
