@@ -1149,3 +1149,6 @@ after 6 iterations, my bot has barely improved against top players at all.
 anything that can be done or optimised about this? is my claude not implementing the right fixes? 
 
 do optimisations to the script to make it more efficient. for example, the absolute 20 minute timer is a big obstacle. and the fixes provided by claude need to work
+
+
+claude shouldn't just parameter tune but introduce and copy strategies and optimisatios to the main code itself.
