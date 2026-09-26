@@ -1144,3 +1144,8 @@ based on everything we have talked about, can you come up with an innovative sol
 
 fix autonomous studio not fetching battles correctly, switch model from ollama to a headless claude install in the terminal, make sure to make it efficient and not exhaust too much credits. autonomous studio basically tries to queue matches against top leaderboard bots in unranked mode from battlecode, then intercepts the match data (my bot moves, opponent's moves, etc) and feeds it to a claude instance to automatically improve my bot based on my mistakes and the opponent's strategies. There is no need for the AI sandbox, the claude should have access to the entire folder. mostly it would improve and strategies and core dividing algorithms to not cause losses, etc. 
 
+after 6 iterations, my bot has barely improved against top players at all. 
+
+anything that can be done or optimised about this? is my claude not implementing the right fixes? 
+
+do optimisations to the script to make it more efficient. for example, the absolute 20 minute timer is a big obstacle. and the fixes provided by claude need to work
