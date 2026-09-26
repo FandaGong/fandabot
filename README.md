@@ -1140,3 +1140,187 @@ one strategy used by top teams to evade death in long dragons is to split into a
 this is so frustrating, my dragons always lose becuase of some strategy that i can easily see.
 
 based on everything we have talked about, can you come up with an innovative solution to he game itself? Basically, we want human like intelligence played from my bot, within the maximum runtime of 25ms. for all the weights, they should be scaled depending on what the bot sees from the map,  sot hat the bot is adaptable. what strategies do you think? the bot should be adaptive and not be completely map specific, so that even if there was a very bizarre map it would work. maybe implement more macro and micro balance with global 'birds-eye-view' strategy and intelligence?
+
+
+fix autonomous studio not fetching battles correctly, switch model from ollama to a headless claude install in the terminal, make sure to make it efficient and not exhaust too much credits. autonomous studio basically tries to queue matches against top leaderboard bots in unranked mode from battlecode, then intercepts the match data (my bot moves, opponent's moves, etc) and feeds it to a claude instance to automatically improve my bot based on my mistakes and the opponent's strategies. There is no need for the AI sandbox, the claude should have access to the entire folder. mostly it would improve and strategies and core dividing algorithms to not cause losses, etc. 
+
+after 6 iterations, my bot has barely improved against top players at all. 
+
+anything that can be done or optimised about this? is my claude not implementing the right fixes? 
+
+do optimisations to the script to make it more efficient. for example, the absolute 20 minute timer is a big obstacle. and the fixes provided by claude need to work
+
+
+claude shouldn't just parameter tune but introduce and copy strategies and optimisatios to the main code itself.
+
+i think the opponents i verse are too highly rated and it is hard for claude to get any useful information. how about selecting some opponents within 50 elo in front of me?
+claude should be able to make map specific changes as well, but of course they just be map specific strategies and not affect the all-purpose bot.、
+
+instead of waiting to fit 11 games inside the hourly limit, just play some of the 11 games that are the most critical and refine the strategies made. 
+what if during the time waiting for hourly allowance it runs genetic optimisations against itself?
+
+You are tasked with refactoring and optimizing `autonomous_studio.py` to improve cycle speed, reduce token spend, prevent redundant network calls, and make bot verification more robust.
+
+Follow this checklist step-by-step. Do not break existing functionality or change the external behavior of tools in `tools/`. Verify syntax and runs after editing.
+
+---
+
+### Phase 1: Network & Polling Efficiency
+
+- [ ] **1.1. Eliminate Redundant Match Fetches in `harvest()`**
+  - **Issue**: `harvest()` calls `api.get(f"/battles/{gid}")` for every game, even though `d` (from `details[bid]`) already contains most match metadata.
+  - **Task**: Inspect the payload structure of `details[bid]` from `wait_for()`. Reuse `d["match"]` or the game object directly if `teamAId` and `teamBId` are present. Only fall back to `api.get(f"/battles/{gid}")` if critical match fields are absent.
+
+- [ ] **1.2. Dynamic Polling with Exponential Backoff in `wait_for()`**
+  - **Issue**: A rigid 20s sleep creates latency when games finish quickly and wastes evolution cycles.
+  - **Task**: Implement adaptive polling:
+    - Start with a 5-second poll interval.
+    - Increment by 3–5 seconds on each poll up to a max cap of 20 seconds.
+    - If `EVOLVER` is enabled, replace `EVOLVER.step()` with `EVOLVER.run_until(time.time() + current_interval)` to make full use of dynamic wait windows.
+
+---
+
+### Phase 2: Fast-Fail & Simulator Speedups
+
+- [ ] **2.1. Add a Dedicated Early Compilation Check**
+  - **Issue**: If Claude generates broken C++ syntax, `isolation_check()` currently spins up parallel threads before catching the build failure.
+  - **Task**:
+    - Add a helper function `verify_compiles(bot_dir) -> (bool, str)`.
+    - Run a single lightweight headless build/run (e.g., `unswbc run --no-replay maps/default_small.map bot_dir bot_dir` with a short 60s timeout) immediately after Claude finishes editing.
+    - If it fails, restore baseline immediately, log the compiler stderr, append to `NOTES.md`, and return early without running isolation or gate suites.
+
+- [ ] **2.2. Short-Circuit and Target Scope in `isolation_check()`**
+  - **Issue**: Running 2 seeds across all maps for both old and new bots is excessively slow ($4 \times N_{\text{maps}}$ local games).
+  - **Task**:
+    - Parse `read_scope()` *before* running `isolation_check(baseline, a, scope)`.
+    - If `scope` is defined (`maps: mapA, mapB`):
+      - Test all target maps in `scope`.
+      - Pick an un-targeted control sample of 2 random maps (not all maps) to verify isolation.
+    - **Early Exit / Fail-Fast**: If running in batches and an unexpected map shows behavioral divergence (`affected - scope`), stop queueing/evaluating remaining maps immediately and flag the violation.
+
+---
+
+### Phase 3: Token Budget & Prompt Optimization
+
+- [ ] **3.1. Deduplicate & Cap Injected Replay Digests**
+  - **Issue**: Passing all losing digests floods the prompt context with 40k–80k tokens, inflating multi-turn chat costs.
+  - **Task**:
+    - In `cycle()`, when selecting digests for `PROMPT`:
+      - Sort losing/drawing games by severity (e.g., lowest margin first, then losses before draws).
+      - Take at most **top 4-5 representative digests**.
+      - If games were omitted, append a 1-line note: `"[X additional game digests omitted for brevity; see report.md for full logs]"`
+    - Add a CLI flag `--max-digests` (default: `5`).
+
+- [ ] **3.2. Adjust Sensible Defaults for Claude Runs**
+  - **Task**:
+    - Change `--max-turns` default from `80` to `40`. (40 turns is more than sufficient for a single tactical change; 80 risks expensive runaway loops).
+
+---
+
+### Phase 4: Gate Robustness
+
+- [ ] **4.1. Mirror-Match Awareness in `gate()`**
+  - **Issue**: Map asymmetry can bias single-game outcomes against the candidate bot.
+  - **Task**:
+    - Verify how `tools/eval_maps.py` handles side swapping. Ensure `--gate-games` evaluates equal games as Player A and Player B, or pass arguments ensuring both sides are tested symmetrically for each map/seed.
+
+---
+
+### Phase 5: Verification & Sanity Checks
+
+- [ ] **5.1. Test Dry Run**
+  - Run `python3 autonomous_studio.py --once --no-claude` and confirm:
+    - Map syncing still works.
+    - Polling backoff behaves properly.
+    - Replay harvesting does not trigger redundant API round-trips.
+- [ ] **5.2. Test Rejection & Compilation Gate**
+  - Introduce an intentional syntax error in `my_bot/main.cpp` and confirm `verify_compiles` rejects it within seconds before attempting `isolation_check`.
+     
+You are tasked with upgrading `autonomous_studio.py` to prevent progress flattening, revert thrashing, and baseline drift during long unattended runs (12+ hours).
+
+Implement the following 4 architectural upgrades directly into `autonomous_studio.py` and its prompt templates. Keep all edits minimal, robust, and backwards-compatible.
+
+---
+
+### Step 1: Implement the "Idea Graveyard" (Anti-Thrashing Memory)
+
+**Problem**: Claude often re-attempts variations of tactics that were already tested, failed on the server, and got reverted.
+**Solution**: Maintain a structured `studio_runs/GRAVEYARD.md` that records reverted changes and injects banned concepts into future prompts.
+
+1. **Record on Revert**:
+   - In `evaluate_pending()`, when `reverted == True`, append a structured entry to `os.path.join(RUNS, "GRAVEYARD.md")`:
+     ```markdown
+     - [CYCLE {cycle}] CONCEPT: {short description of what was attempted}
+       OUTCOME: Reverted (score {bs} -> {as_}, margin {bm} -> {am})
+       FAILURE LESSON: Local self-play passed, but lost on ladder vs {opponent}. Do not re-implement this tactical variant without addressing server death causes.
+     ```
+2. **Inject into Prompt**:
+   - In `cycle()`, read the last 5 entries from `GRAVEYARD.md`.
+   - Add a new section to `PROMPT`:
+     ```text
+     ## Graveyard (Banned Tactics - DO NOT REPEAT)
+     These recent concepts failed server evaluation and were rolled back:
+     {graveyard_entries}
+     Do NOT propose tactical variants of the above ideas unless you explicitly solve the stated failure mode.
+     ```
+
+---
+
+### Step 2: Implement "Anchor League Gating" (Prevent Intransitive Drift)
+
+**Problem**: Gating candidate bots solely against `baseline` (the immediate ancestor) causes rock-paper-scissors drift: the new bot beats the baseline, but quietly regresses against the broader meta.
+**Solution**: Gate against both the immediate baseline AND a persistent historical "Anchor Bot".
+
+1. **Anchor Management**:
+   - Create an anchors directory: `os.path.join(RUNS, "anchors")`.
+   - On startup, if no anchor exists, snapshot the current `my_bot/` as `anchors/anchor_v1`.
+   - Whenever a bot is accepted on the server with a clear win rate (e.g. net positive margin and $\ge 50\%$ wins), snapshot it as the new latest anchor: `anchors/anchor_v{cycle}`. Keep at most the 3 latest anchors.
+2. **Update `gate()`**:
+   - First, run the normal regression check against `baseline`.
+   - If that passes, pick the latest anchor from `RUNS/anchors/` (if it differs from baseline) and run a fast 2-map sanity check:
+     `python3 tools/eval_maps.py BOT_DIR latest_anchor -n 1 -m default_small,stronghold`
+   - If the candidate bot loses both games cleanly to the historical anchor, **REJECT** the candidate with: `REJECTED: regressed against historical anchor {anchor_name}`.
+
+---
+
+### Step 3: Implement "Escalation Mode" (Break the Architectural Ceiling)
+
+**Problem**: After 3–4 cycles of micro-heuristic tweaking, Claude hits a ceiling. It keeps adding minor `if/else` checks to `main.cpp` that fail to move ladder ELO.
+**Solution**: Detect stagnation and escalate the prompt from "bugfix mode" to "architectural overhaul mode".
+
+1. **Track Stagnation in `state.json`**:
+   - Add `consecutive_reverts` to `load_state()`.
+   - If a change is accepted by the server: reset `st["consecutive_reverts"] = 0`.
+   - If a change is reverted (or rejected by gate 2 times in a row): increment `st["consecutive_reverts"] += 1`.
+2. **Escalate Prompt when `consecutive_reverts >= 3`**:
+   - If `st["consecutive_reverts"] >= 3`, append an `## ESCALATION DIRECTIVE` to the top of `PROMPT`:
+     ```text
+     ================================================================================
+     CRITICAL ALERT: Tactical micro-patches have stalled (3+ consecutive reverts).
+     You are FORBIDDEN from adding minor heuristic tweaks or simple if/else condition checks.
+     You MUST implement ONE of the following fundamental algorithmic upgrades:
+       1. VORONOI / TERRITORY PARTITIONING: Multi-source BFS from all snake heads to calculate guaranteed cell control and steer toward safe territory.
+       2. FLOOD-FILL TRAP DETECTOR: Check if the chamber size ahead is strictly smaller than dragon length; path around bottlenecks.
+       3. 2-PLY MINIMAX / LOOKAHEAD: For adjacent head encounters, simulate all 4 legal enemy moves to guarantee a non-losing collision outcome before stepping.
+       4. GLOBAL FLOW-FIELD / HEATMAP: Replace repeated point BFS with a single Dijkstra flow field updated each turn.
+     Declare which major system you are building in your summary.
+     ================================================================================
+     ```
+
+---
+
+### Step 4: Shorten Focus Cycles & Diversify Opponents
+
+**Problem**: Spending 3+ cycles on one opponent causes Claude to overfit to that specific bot’s idiosyncrasies.
+**Solution**:
+1. Change the default `--focus` argument from `3` to `2` (Cycle 1: scrim & propose change; Cycle 2: evaluate & rotate immediately).
+2. In `choose_focus()`, if the current focus opponent caused 2 reverts in a row, force an early rotation even if `cycles < a.focus`.
+
+---
+
+### Verification
+Once implemented:
+1. Verify `python3 autonomous_studio.py --help` shows the updated `--focus` default of `2`.
+2. Inspect `evaluate_pending()` to confirm that a simulated revert writes cleanly to `studio_runs/GRAVEYARD.md`.
+3. Check `load_state()` and `save_state()` to ensure `consecutive_reverts` persists cleanly across reboots.
+4. Verify that `gate()` does not fail if `RUNS/anchors/` contains no anchors yet on cycle 1.
