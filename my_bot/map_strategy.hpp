@@ -1,0 +1,563 @@
+#pragma once
+// Map detection, full-map knowledge and strategy selection.
+//
+// Every dragon runs its own copy of this, so detection is repeated per dragon
+// (split children included). A dragon starts on the general strategy and
+// switches to a map-specific one as soon as exactly one known map is
+// consistent with everything it has seen:
+//   * the map size must match,
+//   * every visible edge must have the same type (open / kelp / portal),
+//   * a tile reports a countdown iff it can spawn pearls, and the countdown
+//     never exceeds the tile's max_gap.
+// Verification continues every turn; any contradiction drops the dragon back
+// to the general strategy for the rest of the game.
+
+#include "helper.hpp"
+#include "map_db.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace mapstrat {
+
+using unswbc::Controller;
+using unswbc::Direction;
+using unswbc::Game;
+using unswbc::Position;
+
+constexpr int kMaxTiles = 64 * 64;
+constexpr int kFar = 1 << 20;
+
+struct Point { int x, y; };
+
+// Tunable behaviour. The defaults reproduce the original (general) bot
+// exactly; map profiles override only what they need.
+struct Profile {
+    const char* name = "general";
+
+    // Splitting: minimum length to split off a 2-long child, by team size.
+    int split_len_small = 4;   // fewer than 10 dragons
+    int split_len_mid = 6;     // 10..23 dragons
+    int split_len_large = 8;   // 24+ dragons
+    int max_units = 42;
+    int split_until_round = 425;
+
+    // Combat.
+    bool kamikaze = true;              // short dragons may trade themselves for enemy heads
+    int kamikaze_min_units = 1;        // ...but only while the team has at least this many dragons
+    double head_contact_penalty = 0;   // cost of ending next to an enemy head (h2h risk)
+    double head_near_fraction = 0.0;   // fraction of that cost for ending two steps away
+    int head_contact_min_len = 4;      // shorter dragons are hunters and ignore the penalty
+    bool evasion_split = true;         // split (standing still) when an enemy head is adjacent
+
+    // Multipliers on the general engine's score terms.
+    double center_rush = 1.0;
+    double lane = 1.0;
+    double spawner_pull = 1.0;
+    double pearl_pull = 1.0;
+    double portal_pull = 1.0;
+    double barren_repel = 1.0;
+
+    // Map-knowledge planner (only active once the map is identified).
+    double plan_weight = 0.0;          // score per BFS step of progress toward the target
+    double fountain_bias = 0.0;        // extra value per unit spawn rate (fast-respawning tiles)
+    double enemy_side_value = 1.0;     // value multiplier for tiles the enemy reaches first
+
+    // Dead-end corridors: enter when the corridor holds at least this many
+    // expected pearls, eat them, then split at the end so the child (the rear
+    // segments, facing back out) escapes. 0 disables.
+    int pit_harvest_min_pearls = 0;
+};
+
+// Map-specific profiles live in map_profiles.hpp.
+inline Profile const& general_profile();
+inline Profile const* profile_for(char const* map_key);
+
+namespace detail {
+
+inline int wrap(int v, int n) { return ((v % n) + n) % n; }
+
+inline int dir_index(Direction d) {
+    switch (d.value) {
+        case Direction::NORTH: return 0;
+        case Direction::EAST: return 1;
+        case Direction::SOUTH: return 2;
+        default: return 3;
+    }
+}
+
+inline Direction dir_from_index(int i) {
+    static Direction const dirs[4] = {Direction::NORTH, Direction::EAST, Direction::SOUTH, Direction::WEST};
+    return dirs[i & 3];
+}
+
+constexpr int kDx[4] = {0, 1, 0, -1};
+constexpr int kDy[4] = {-1, 0, 1, 0};
+
+}  // namespace detail
+
+// Static knowledge of one identified map, with a portal-aware move graph.
+class KnownMap {
+public:
+    mapdb::MapInfo const* info = nullptr;
+    int w = 0, h = 0;
+    // For each tile and direction: destination tile after moving, or -1 for kelp.
+    std::vector<int> next;
+    std::vector<uint8_t> edge_type;   // [tile * 4 + dir]: 0 open, 1 kelp, 2 portal
+    std::vector<float> rate;          // expected spawns per round when empty
+    std::vector<int16_t> min_gap, max_gap;
+
+    void load(mapdb::MapInfo const& m) {
+        info = &m;
+        w = m.w;
+        h = m.h;
+        int const n = w * h;
+        edge_type.assign(n * 4, 0);
+        next.assign(n * 4, -1);
+        rate.assign(n, 0.f);
+        min_gap.assign(n, 0);
+        max_gap.assign(n, 0);
+
+        std::vector<int> north_pid(n, -1), west_pid(n, -1);
+        for (int i = 0; i < m.num_portals; ++i) {
+            auto const& p = m.portals[i];
+            (p.side == 'N' ? north_pid : west_pid)[p.y * w + p.x] = p.id;
+        }
+        for (int t = 0; t < n; ++t) {
+            auto const g = m.gap_classes[m.gaps[t] - 'A'];
+            min_gap[t] = g.min_gap;
+            max_gap[t] = g.max_gap;
+            rate[t] = g.max_gap > 0 ? 2.f / float(g.min_gap + g.max_gap) : 0.f;
+        }
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                int const t = y * w + x;
+                for (int d = 0; d < 4; ++d) {
+                    int et, pid;
+                    edge_at(x, y, d, et, pid, north_pid, west_pid);
+                    edge_type[t * 4 + d] = uint8_t(et);
+                    if (et == 1) continue;
+                    int nx = detail::wrap(x + detail::kDx[d], w);
+                    int ny = detail::wrap(y + detail::kDy[d], h);
+                    if (et == 2 && !portal_exit(x, y, d, pid, nx, ny)) continue;
+                    next[t * 4 + d] = ny * w + nx;
+                }
+            }
+        }
+    }
+
+    int idx(int x, int y) const { return detail::wrap(y, h) * w + detail::wrap(x, w); }
+
+    // Tile a mirror image of (x, y) under the map's symmetry.
+    Point mirror(int x, int y) const {
+        switch (info->symmetry) {
+            case 'X': return {w - 1 - x, y};
+            case 'Y': return {x, h - 1 - y};
+            default: return {w - 1 - x, h - 1 - y};
+        }
+    }
+
+private:
+    void edge_at(int x, int y, int d, int& type, int& pid,
+                 std::vector<int> const& north_pid, std::vector<int> const& west_pid) const {
+        // Edges are stored as the north and west side of each tile.
+        int ex = x, ey = y;
+        bool north = (d == 0 || d == 2);
+        if (d == 2) ey = detail::wrap(y + 1, h);
+        if (d == 1) ex = detail::wrap(x + 1, w);
+        char const code = info->edges[ey * w + ex] - '0';
+        type = north ? code % 3 : code / 3;
+        pid = north ? north_pid[ey * w + ex] : west_pid[ey * w + ex];
+    }
+
+    // Where the head lands after crossing portal `pid` from (x, y) in direction d.
+    bool portal_exit(int x, int y, int d, int pid, int& nx, int& ny) const {
+        bool const north = (d == 0 || d == 2);
+        int ex = x, ey = y;
+        if (d == 2) ey = detail::wrap(y + 1, h);
+        if (d == 1) ex = detail::wrap(x + 1, w);
+        for (int i = 0; i < info->num_portals; ++i) {
+            auto const& p = info->portals[i];
+            if (p.id != pid || (p.side == 'N') != north) continue;
+            if (p.x == ex && p.y == ey) continue;  // this is the edge we are entering
+            // The partner edge is the north/west side of (p.x, p.y). Moving
+            // south/east lands on that tile, north/west on the tile beyond it.
+            if (d == 1 || d == 2) {
+                nx = p.x;
+                ny = p.y;
+            } else {
+                nx = detail::wrap(p.x + detail::kDx[d], w);
+                ny = detail::wrap(p.y + detail::kDy[d], h);
+            }
+            return true;
+        }
+        return false;
+    }
+};
+
+class Strategist {
+public:
+    // Call once per turn, straight after unswbc::update().
+    void begin_turn(Controller const& ct, Game const& game) {
+        round_ = game.get_round_num();
+        just_identified_ = false;
+        just_lost_ = false;
+        if (!initialised_) init(ct, game);
+        if (state_ != State::Failed) detect(ct);
+        if (state_ == State::Known) {
+            observe(ct);
+            plan(ct);
+        }
+    }
+
+    Profile const& profile() const { return *profile_; }
+    bool map_known() const { return state_ == State::Known; }
+    bool just_identified() const { return just_identified_; }
+    // True on the turn a previously identified map was contradicted: any
+    // knowledge preloaded from it should be discarded.
+    bool just_lost() const { return just_lost_; }
+    KnownMap const& known() const { return map_; }
+
+    std::string label() const {
+        if (state_ == State::Known) return std::string("map:") + map_.info->key + " strat:" + profile_->name;
+        if (state_ == State::Failed) return "map:unknown strat:general";
+        return "map:? (" + std::to_string(num_candidates_) + " candidates) strat:general";
+    }
+
+    bool known_kelp(int x, int y, Direction d) const {
+        return map_known() && map_.edge_type[map_.idx(x, y) * 4 + detail::dir_index(d)] == 1;
+    }
+    bool known_spawner(int x, int y) const { return map_known() && map_.max_gap[map_.idx(x, y)] > 0; }
+
+    // Tile the head lands on when moving d (follows portals when the map is known).
+    Position landing(Position head, Direction d) const {
+        if (map_known()) {
+            int const t = map_.next[map_.idx(head.x, head.y) * 4 + detail::dir_index(d)];
+            if (t >= 0) return Position(t % map_.w, t / map_.w);
+        }
+        return head.add_dir(d);
+    }
+
+    // Extra score for moving in direction d: planner progress plus the
+    // head-contact penalty. Zero on the general strategy.
+    double move_bonus(Controller const& ct, Direction d) const {
+        double bonus = 0.0;
+        Position const land = landing(ct.get_position(), d);
+
+        if (map_known() && profile_->plan_weight > 0 && target_ >= 0) {
+            int const g = goal_dist_[map_.idx(land.x, land.y)];
+            bonus -= profile_->plan_weight * std::min(g, 60);
+        }
+
+        // Short dragons are hunters, unless they are all the team has left.
+        bool const hunter = ct.get_length() < profile_->head_contact_min_len &&
+                            ct.get_unit_count() >= profile_->kamikaze_min_units;
+        if (profile_->head_contact_penalty > 0 && !hunter) {
+            for (Position const& e : enemy_heads_) {
+                if (adjacent(land, e)) {
+                    bonus -= profile_->head_contact_penalty;
+                } else if (profile_->head_near_fraction > 0 && within_two(land, e)) {
+                    bonus -= profile_->head_contact_penalty * profile_->head_near_fraction;
+                }
+            }
+        }
+        return bonus;
+    }
+
+    int target() const { return target_; }
+
+    bool may_trade(Controller const& ct) const {
+        return profile_->kamikaze && ct.get_unit_count() >= profile_->kamikaze_min_units;
+    }
+
+    // Walks the forced corridor entered by moving d from head. Returns the
+    // expected pearls in it if it is a dead end, -1 otherwise (or if unknown).
+    double pit_pearls(Position head, Direction d) const {
+        if (!map_known()) return -1;
+        int prev = map_.idx(head.x, head.y);
+        int cur = map_.next[prev * 4 + detail::dir_index(d)];
+        if (cur < 0) return -1;
+        double pearls = 0.0;
+        for (int steps = 1; steps <= 40; ++steps) {
+            if (blocked_[cur]) return -1;
+            pearls += expected(cur, steps);
+            int exits = 0, nxt = -1;
+            for (int k = 0; k < 4; ++k) {
+                int const n = map_.next[cur * 4 + k];
+                if (n < 0 || n == prev || blocked_[n]) continue;
+                ++exits;
+                nxt = n;
+            }
+            if (exits == 0) return pearls;
+            if (exits > 1) return -1;
+            prev = cur;
+            cur = nxt;
+        }
+        return -1;
+    }
+
+private:
+    enum class State { Detecting, Known, Failed };
+
+    void init(Controller const& ct, Game const& game) {
+        initialised_ = true;
+        my_id_ = ct.get_id();
+        auto const [w, h] = game.get_map_size();
+        num_candidates_ = 0;
+        for (int i = 0; i < mapdb::kNumMaps; ++i) {
+            if (mapdb::kMaps[i].w == w && mapdb::kMaps[i].h == h) candidates_[num_candidates_++] = i;
+        }
+        if (num_candidates_ == 0) state_ = State::Failed;
+    }
+
+    static bool tile_consistent(mapdb::MapInfo const& m, unswbc::Tile const& tile) {
+        Position const p = tile.get_position();
+        int const t = p.y * m.w + p.x;
+        auto const g = m.gap_classes[m.gaps[t] - 'A'];
+        int const pt = tile.get_pearl_time();
+        if ((pt >= 0) != (g.max_gap > 0)) return false;
+        if (pt > g.max_gap) return false;
+
+        char const here = m.edges[t] - '0';
+        char const south = m.edges[detail::wrap(p.y + 1, m.h) * m.w + p.x] - '0';
+        char const east = m.edges[p.y * m.w + detail::wrap(p.x + 1, m.w)] - '0';
+        int const expect[4] = {here % 3, east / 3, south % 3, here / 3};
+        for (int d = 0; d < 4; ++d) {
+            auto const& e = tile.get_edge(detail::dir_from_index(d));
+            int const got = e.is_portal() ? 2 : (!e.is_passable() ? 1 : 0);
+            if (got != expect[d]) return false;
+        }
+        return true;
+    }
+
+    void detect(Controller const& ct) {
+        int kept = 0;
+        for (int c = 0; c < num_candidates_; ++c) {
+            auto const& m = mapdb::kMaps[candidates_[c]];
+            bool ok = true;
+            for (auto const& tile : ct.get_tiles()) {
+                if (!tile_consistent(m, tile)) { ok = false; break; }
+            }
+            if (ok) candidates_[kept++] = candidates_[c];
+        }
+        num_candidates_ = kept;
+
+        if (num_candidates_ == 0) {
+            just_lost_ = (state_ == State::Known);
+            state_ = State::Failed;
+            profile_ = &general_profile();
+            target_ = -1;
+            return;
+        }
+        if (num_candidates_ == 1 && state_ == State::Detecting) identify(ct, mapdb::kMaps[candidates_[0]]);
+    }
+
+    void identify(Controller const& ct, mapdb::MapInfo const& m) {
+        state_ = State::Known;
+        just_identified_ = true;
+        map_.load(m);
+        Profile const* p = profile_for(m.key);
+        profile_ = p ? p : &general_profile();
+
+        int const n = m.w * m.h;
+        seen_round_.assign(n, -1);
+        spawn_due_.assign(n, -1);
+        pearl_.assign(n, 0);
+        head_dist_.assign(n, kFar);
+        goal_dist_.assign(n, kFar);
+        blocked_.assign(n, 0);
+        value_.assign(n, 0.f);
+
+        // Which side of the map file are we? Original dragons know for sure from
+        // their id; split children fall back to the team letter (team 0 = A).
+        file_team_ = ct.get_team() == unswbc::Team::A ? 0 : 1;
+        for (int i = 0; i < m.num_spawns; ++i) {
+            auto const& s = m.spawns[i];
+            Position const head = ct.get_position();
+            if (s.id == my_id_ && round_ <= 1 && head.x == s.x && head.y == s.y) file_team_ = s.team;
+        }
+        home_.clear();
+        for (int i = 0; i < m.num_spawns; ++i) {
+            if (m.spawns[i].team == file_team_) home_.push_back({m.spawns[i].x, m.spawns[i].y});
+            else away_.push_back({m.spawns[i].x, m.spawns[i].y});
+        }
+    }
+
+    bool within_two(Position a, Position b) const {
+        for (int d = 0; d < 4; ++d) {
+            if (adjacent(landing(a, detail::dir_from_index(d)), b)) return true;
+        }
+        return false;
+    }
+
+    bool adjacent(Position a, Position b) const {
+        for (int d = 0; d < 4; ++d) {
+            Position const n = landing(a, detail::dir_from_index(d));
+            if (n == b) return true;
+        }
+        return false;
+    }
+
+    // Update pearl knowledge from the visible window.
+    void observe(Controller const& ct) {
+        enemy_heads_.clear();
+        std::fill(blocked_.begin(), blocked_.end(), 0);
+        for (auto const& tile : ct.get_tiles()) {
+            Position const p = tile.get_position();
+            int const t = map_.idx(p.x, p.y);
+            seen_round_[t] = round_;
+            if (auto const* part = tile.get_dragon()) {
+                blocked_[t] = 1;
+                if (part->get_team() != ct.get_team() && part->is_head()) enemy_heads_.push_back(p);
+            }
+            if (tile.has_pearl()) {
+                pearl_[t] = 1;
+            } else {
+                pearl_[t] = 0;
+                if (tile.get_pearl_time() >= 0) spawn_due_[t] = round_ + tile.get_pearl_time();
+            }
+        }
+        // Mirror tiles share their countdown with the tiles we can see.
+        for (auto const& tile : ct.get_tiles()) {
+            Position const p = tile.get_position();
+            if (tile.get_pearl_time() < 0) continue;
+            Point const m = map_.mirror(p.x, p.y);
+            int const mt = map_.idx(m.x, m.y);
+            if (seen_round_[mt] != round_) spawn_due_[mt] = round_ + tile.get_pearl_time();
+        }
+    }
+
+    void bfs(int source, std::vector<int>& dist, bool respect_blocked) const {
+        std::fill(dist.begin(), dist.end(), kFar);
+        static int queue[kMaxTiles];
+        int head = 0, tail = 0;
+        dist[source] = 0;
+        queue[tail++] = source;
+        while (head < tail) {
+            int const cur = queue[head++];
+            for (int d = 0; d < 4; ++d) {
+                int const nt = map_.next[cur * 4 + d];
+                if (nt < 0 || dist[nt] != kFar) continue;
+                if (respect_blocked && blocked_[nt]) continue;
+                dist[nt] = dist[cur] + 1;
+                queue[tail++] = nt;
+            }
+        }
+    }
+
+    // Expected pearls at tile t if we arrive in `eta` rounds.
+    float expected(int t, int eta) const {
+        if (map_.max_gap[t] <= 0) return 0.f;
+        if (pearl_[t]) return round_ - seen_round_[t] <= 20 ? 1.f : 0.7f;
+        int const arrive = round_ + eta;
+        if (spawn_due_[t] >= 0) {
+            if (arrive >= spawn_due_[t]) return seen_round_[t] == round_ || arrive - spawn_due_[t] < 30 ? 0.9f : 0.75f;
+            // After an attempt the next one is at least min_gap later, so a
+            // near-due tile is worth waiting beside.
+            return spawn_due_[t] - arrive <= 2 ? 0.4f : 0.f;
+        }
+        // Never seen: chance the initial countdown has run out by arrival.
+        float const lo = map_.min_gap[t], hi = map_.max_gap[t];
+        float const p = (float(arrive) - lo + 1.f) / (hi - lo + 1.f);
+        return 0.85f * std::clamp(p, 0.f, 1.f);
+    }
+
+    void plan(Controller const& ct) {
+        Profile const& P = *profile_;
+        target_ = -1;
+        if (P.plan_weight <= 0) return;
+
+        Position const head = ct.get_position();
+        int const h_idx = map_.idx(head.x, head.y);
+        bfs(h_idx, head_dist_, true);
+
+        // Visible allies claim the pearls they are closer to.
+        std::vector<Position> allies;
+        for (auto const& tile : ct.get_tiles()) {
+            auto const* part = tile.get_dragon();
+            if (part && part->is_head() && part->get_team() == ct.get_team() && part->get_id() != my_id_) {
+                allies.push_back(tile.get_position());
+            }
+        }
+
+        int const n = map_.w * map_.h;
+        for (int t = 0; t < n; ++t) {
+            value_[t] = (head_dist_[t] < kFar && !blocked_[t]) ? expected(t, head_dist_[t]) : 0.f;
+            if (value_[t] > 0 && P.fountain_bias > 0) value_[t] *= 1.f + float(P.fountain_bias) * map_.rate[t];
+        }
+
+        double best = 0.0;
+        int best_t = -1;
+        for (int t = 0; t < n; ++t) {
+            int const d = head_dist_[t];
+            if (d == 0 || d >= kFar) continue;
+            int const x = t % map_.w, y = t / map_.w;
+            // Value of the tile plus what is walkable around it, so patches beat
+            // lone pearls (graph neighbours: a fountain behind kelp doesn't count).
+            double v = value_[t];
+            double near = 0.0;
+            for (int d1 = 0; d1 < 4; ++d1) {
+                int const n1 = map_.next[t * 4 + d1];
+                if (n1 < 0) continue;
+                near += value_[n1] * 0.35;
+                for (int d2 = 0; d2 < 4; ++d2) {
+                    int const n2 = map_.next[n1 * 4 + d2];
+                    if (n2 >= 0 && n2 != t) near += value_[n2] * 0.075;
+                }
+            }
+            v += near;
+            if (v <= 0.05) continue;
+
+            for (Position const& a : allies) {
+                int const ad = torus(a.x, a.y, x, y);
+                if (ad + 1 < d) { v *= 0.3; break; }
+            }
+            if (P.enemy_side_value != 1.0 && !away_.empty()) {
+                int dh = kFar, da = kFar;
+                for (Point const& s : home_) dh = std::min(dh, torus(s.x, s.y, x, y));
+                for (Point const& s : away_) da = std::min(da, torus(s.x, s.y, x, y));
+                if (da < dh) v *= P.enemy_side_value;
+            }
+            if (t == last_target_) v *= 1.15;  // stickiness against dithering
+            double const score = v / (d + 3.0);
+            if (score > best) { best = score; best_t = t; }
+        }
+
+        target_ = best_t;
+        last_target_ = best_t;
+        if (target_ >= 0) bfs(target_, goal_dist_, false);
+    }
+
+    int torus(int x1, int y1, int x2, int y2) const {
+        int dx = std::abs(x1 - x2), dy = std::abs(y1 - y2);
+        return std::min(dx, map_.w - dx) + std::min(dy, map_.h - dy);
+    }
+
+    bool initialised_ = false;
+    State state_ = State::Detecting;
+    bool just_identified_ = false;
+    bool just_lost_ = false;
+    int candidates_[mapdb::kNumMaps] = {};
+    int num_candidates_ = 0;
+    int my_id_ = 0;
+    int round_ = 0;
+    int file_team_ = 0;
+    Profile const* profile_ = &general_profile();
+    KnownMap map_;
+
+    std::vector<int> seen_round_, spawn_due_;
+    std::vector<uint8_t> pearl_, blocked_;
+    std::vector<int> head_dist_, goal_dist_;
+    std::vector<float> value_;
+    std::vector<Position> enemy_heads_;
+    std::vector<Point> home_, away_;
+    int target_ = -1;
+    int last_target_ = -1;
+};
+
+}  // namespace mapstrat
