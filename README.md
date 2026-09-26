@@ -1140,3 +1140,7 @@ one strategy used by top teams to evade death in long dragons is to split into a
 this is so frustrating, my dragons always lose becuase of some strategy that i can easily see.
 
 based on everything we have talked about, can you come up with an innovative solution to he game itself? Basically, we want human like intelligence played from my bot, within the maximum runtime of 25ms. for all the weights, they should be scaled depending on what the bot sees from the map,  sot hat the bot is adaptable. what strategies do you think? the bot should be adaptive and not be completely map specific, so that even if there was a very bizarre map it would work. maybe implement more macro and micro balance with global 'birds-eye-view' strategy and intelligence?
+
+
+fix autonomous studio not fetching battles correctly, switch model from ollama to a headless claude install in the terminal, make sure to make it efficient and not exhaust too much credits. autonomous studio basically tries to queue matches against top leaderboard bots in unranked mode from battlecode, then intercepts the match data (my bot moves, opponent's moves, etc) and feeds it to a claude instance to automatically improve my bot based on my mistakes and the opponent's strategies. There is no need for the AI sandbox, the claude should have access to the entire folder. mostly it would improve and strategies and core dividing algorithms to not cause losses, etc. 
+
