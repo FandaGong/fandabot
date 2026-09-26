@@ -1,8 +1,8 @@
 #pragma once
 struct HyperParams {
-    double weight_space = 6.98;
+    double weight_space = 7.284;
     double weight_open_exit_1 = -143.3;
-    double weight_barren_penalty = -22.01;
+    double weight_barren_penalty = -21.34;
     double weight_pearl_base = 59.28;
     double weight_pearl_midgame = 60.0;
     double weight_pearl_len3 = 2.91;

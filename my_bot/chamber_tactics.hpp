@@ -1,0 +1,296 @@
+#pragma once
+// Chamber tactics: small pockets (at most CHAMBER_MAX tiles) whose only way
+// out is one bottleneck tile. A long dragon that walks in plugs the
+// bottleneck with its own body, so it cannot come back out whole.
+//
+//   * Airlock: the pocket has a cycle. Keep walking it until exactly one tile
+//     is free, then split so the head part fits the pocket (and loops, chasing
+//     its tail) while the tail part leaves through the bottleneck. Never wait
+//     for 0 free tiles: then the head has nowhere to step.
+//   * Harpoon: the pocket is a one-wide dead end. Eat the pearls ahead, then
+//     leave a 2-long head in the tube and send the rest back out as the child
+//     (the child is the old tail reversed, so it retraces the way in).
+//
+// Map knowledge comes from a World with:
+//   bool wall(Position, Direction)   kelp on that edge (seen now or remembered)
+//   bool portal(Position, Direction) portal on that edge
+//   bool known(Position)             the tile's edges are known
+//   bool pearl(Position)             a pearl lies there
+
+#include "helper.hpp"
+
+#include <algorithm>
+#include <cstdint>
+
+namespace chamber {
+
+using unswbc::Controller;
+using unswbc::Direction;
+using unswbc::DragonPart;
+using unswbc::Position;
+using unswbc::Tile;
+
+constexpr int CHAMBER_MAX = 16;
+constexpr int OPEN = CHAMBER_MAX + 1;
+// The 2-long head a harpoon leaves behind dies in the pit, so the pit must
+// hold 3+ pearls for the child to come out longer than the dragon went in.
+constexpr int HARPOON_MIN_PEARLS = 3;
+
+struct Chamber {
+    int n = 0;
+    Position tiles[CHAMBER_MAX];
+    uint8_t degree[CHAMBER_MAX] = {};  // links to other chamber tiles
+    int edges = 0;
+    int pearls = 0;
+    bool visible = true;  // every tile is in this turn's vision
+
+    int find(Position p) const {
+        for (int i = 0; i < n; ++i)
+            if (tiles[i] == p) return i;
+        return -1;
+    }
+    bool contains(Position p) const { return find(p) >= 0; }
+    // A connected graph with as many edges as nodes has a cycle.
+    bool looped() const { return edges >= n; }
+    // A one-wide tube starting at tiles[0] and ending in a dead end.
+    bool linear() const {
+        if (edges != n - 1 || degree[0] > 1) return false;
+        for (int i = 0; i < n; ++i)
+            if (degree[i] > 2) return false;
+        return true;
+    }
+};
+
+inline bool is_free(Controller const& ct, Position p) {
+    Tile const* t = ct.get_tile(p);
+    return t && !t->get_dragon();
+}
+
+// Flood-fills from start with bottleneck treated as a wall. Returns the number
+// of walkable tiles if they form a chamber (<= CHAMBER_MAX), else OPEN as soon
+// as the fill outgrows it, reaches a portal or reaches a tile of unknown
+// layout. Dragons are ignored (they move); pearl_count is set for a chamber.
+template <class World>
+int analyze_chamber(Controller const& ct, World const& world, Position start, Position bottleneck, int& pearl_count,
+                    Chamber* out = nullptr) {
+    Chamber local;
+    Chamber& c = out ? *out : local;
+    c = Chamber{};
+    pearl_count = 0;
+    c.tiles[c.n++] = start;
+    int link_ends = 0;
+    for (int q = 0; q < c.n; ++q) {
+        Position const p = c.tiles[q];
+        if (world.pearl(p)) c.pearls++;
+        if (!ct.get_tile(p)) c.visible = false;
+        for (Direction d : Direction::get_direction_list()) {
+            if (world.wall(p, d)) continue;
+            if (world.portal(p, d)) return OPEN;
+            Position const np = p.add_dir(d);
+            if (np == bottleneck) continue;
+            if (!world.known(np)) return OPEN;
+            c.degree[q]++;
+            link_ends++;
+            if (c.contains(np)) continue;
+            if (c.n == CHAMBER_MAX) return OPEN;
+            c.tiles[c.n++] = np;
+        }
+    }
+    c.edges = link_ends / 2;
+    pearl_count = c.pearls;
+    return c.n;
+}
+
+// Shortest walk inside the chamber from `from` onto the bottleneck, in steps,
+// and the pearls lying on it (not counting `from`). -1 if there is none.
+template <class World>
+int exit_distance(Chamber const& c, World const& world, Position from, Position bottleneck, int& pearls_on_path) {
+    pearls_on_path = 0;
+    int const s = c.find(from);
+    if (s < 0) return -1;
+    int dist[CHAMBER_MAX], prev[CHAMBER_MAX], queue[CHAMBER_MAX];
+    std::fill(dist, dist + c.n, -1);
+    dist[s] = 0;
+    prev[s] = -1;
+    int qh = 0, qt = 0, goal = -1;
+    queue[qt++] = s;
+    while (qh < qt && goal < 0) {
+        int const u = queue[qh++];
+        for (Direction d : Direction::get_direction_list()) {
+            if (world.wall(c.tiles[u], d)) continue;
+            Position const np = c.tiles[u].add_dir(d);
+            if (np == bottleneck) { goal = u; break; }
+            int const v = c.find(np);
+            if (v < 0 || dist[v] >= 0) continue;
+            dist[v] = dist[u] + 1;
+            prev[v] = u;
+            queue[qt++] = v;
+        }
+    }
+    if (goal < 0) return -1;
+    for (int v = goal; v != s; v = prev[v])
+        if (world.pearl(c.tiles[v])) pearls_on_path++;
+    return dist[goal] + 1;
+}
+
+// The dragon's segments head first, as far as they can be followed (vision,
+// portals). A body segment faces the segment in front of it.
+inline int trace_body(Controller const& ct, Position* out, int max_n) {
+    int const id = ct.get_id();
+    int n = 0;
+    out[n++] = ct.get_position();
+    while (n < max_n) {
+        Position const cur = out[n - 1];
+        bool found = false;
+        for (Direction d : Direction::get_direction_list()) {
+            Position const p = cur.add_dir(d);
+            Tile const* t = ct.get_tile(p);
+            DragonPart const* part = t ? t->get_dragon() : nullptr;
+            if (!part || part->get_id() != id || part->is_head()) continue;
+            if (!(p.add_dir(part->get_dir()) == cur)) continue;
+            out[n++] = p;
+            found = true;
+            break;
+        }
+        if (!found) break;
+    }
+    return n;
+}
+
+struct Decision {
+    enum Kind { NONE, MOVE, SPLIT } kind = NONE;
+    Direction dir = Direction::NORTH;
+    int child = 0;
+};
+
+// Free chamber tiles reachable from `from` over free tiles, `from` excluded.
+inline int free_room(Controller const& ct, Chamber const& c, Position from) {
+    int const s = c.find(from);
+    if (s < 0) return 0;
+    bool seen[CHAMBER_MAX] = {};
+    int queue[CHAMBER_MAX], qh = 0, qt = 0;
+    seen[s] = true;
+    queue[qt++] = s;
+    while (qh < qt) {
+        Position const p = c.tiles[queue[qh++]];
+        for (Direction d : Direction::get_direction_list()) {
+            int const v = c.find(p.add_dir(d));
+            if (v < 0 || seen[v] || !is_free(ct, c.tiles[v])) continue;
+            seen[v] = true;
+            queue[qt++] = v;
+        }
+    }
+    return qt - 1;
+}
+
+template <class World>
+Decision airlock(Controller const& ct, World const& world, Chamber const& c, Position bottleneck, int inside, int len) {
+    Decision r;
+    Position const head = c.tiles[0];
+    // Not trapped when the whole dragon (plus the pearls it eats) fits with a
+    // tile to spare: the tail clears the bottleneck before the head needs it.
+    if (c.n > len + c.pearls) return r;
+
+    int empty = 0;
+    for (int i = 0; i < c.n; ++i) empty += is_free(ct, c.tiles[i]);
+
+    int best_room = -1;
+    for (Direction d : Direction::get_direction_list()) {
+        if (world.wall(head, d)) continue;
+        Position const np = head.add_dir(d);
+        if (!c.contains(np) || !is_free(ct, np)) continue;
+        int const room = free_room(ct, c, np) * 2 + (world.pearl(np) ? 1 : 0);
+        if (room > best_room) { best_room = room; r.dir = d; }
+    }
+    if (best_room < 0) return r;  // no free step: the general evasion split handles it
+
+    // Keep circling while the step still leaves the head a free tile beside it.
+    if (empty >= 2 && best_room >= 2) {
+        r.kind = Decision::MOVE;
+        return r;
+    }
+
+    // Airlock: one free tile left (or the next step would strand the head).
+    // The parent must fit the path to the exit (pearls it eats there grow it)
+    // and stay wholly inside the pocket, with a tile to spare after eating the
+    // pocket's pearls, so its tail keeps freeing tiles as it loops.
+    int pearls_on_path = 0;
+    int const dist_to_exit = exit_distance(c, world, head, bottleneck, pearls_on_path);
+    if (dist_to_exit < 0) return r;
+    int const max_parent = std::min(dist_to_exit - pearls_on_path + 1, inside - c.pearls);
+    int const parent_len = std::clamp(max_parent, 2, len - 2);
+    int const child_k = len - parent_len;
+    if (!ct.can_split(child_k)) return r;
+    r.kind = Decision::SPLIT;
+    r.child = child_k;
+    return r;
+}
+
+template <class World>
+Decision harpoon(Controller const& ct, World const& world, Chamber const& c, Position neck, int len) {
+    Decision r;
+    Position const head = c.tiles[0];
+    bool blocked = true;
+    for (Direction d : Direction::get_direction_list()) {
+        if (world.wall(head, d)) continue;
+        Position const np = head.add_dir(d);
+        if (np == neck || !c.contains(np)) continue;
+        Tile const* t = ct.get_tile(np);
+        blocked = t && t->get_dragon();
+        r.dir = d;
+    }
+    // Step on towards the pearls; once they are eaten (or the tube is
+    // blocked) the head stays behind and the body reverses out.
+    if (c.pearls > 0 && !blocked) {
+        r.kind = Decision::MOVE;
+        return r;
+    }
+    if (!ct.can_split(len - 2)) return r;
+    r.kind = Decision::SPLIT;
+    r.child = len - 2;
+    return r;
+}
+
+// Chamber tactics for this turn. NONE means leave it to the general logic.
+template <class World>
+Decision plan(Controller const& ct, World const& world) {
+    Decision none;
+    int const len = ct.get_length();
+    if (len < 4) return none;
+
+    Position body[CHAMBER_MAX + 2];
+    int const nb = trace_body(ct, body, CHAMBER_MAX + 2);
+
+    // A bottleneck is a body segment that cuts the head's region off from the
+    // rest of the body. Walking back from the head, the neck gives the tube
+    // ahead (harpoon); further back, the first cut whose region has a cycle
+    // is the pocket to loop in (in a 2x2 room the segment beside the door
+    // cuts off a 3-tile tree, the doorway itself the whole room).
+    Chamber c;
+    for (int i = 1; i + 1 < nb; ++i) {
+        int pearls = 0;
+        if (analyze_chamber(ct, world, body[0], body[i], pearls, &c) > CHAMBER_MAX) return none;
+        if (c.contains(body[i + 1])) continue;
+        if (i == 1 && c.linear()) return harpoon(ct, world, c, body[1], len);
+        if (c.looped()) return c.visible ? airlock(ct, world, c, body[i], i, len) : none;
+    }
+    return none;
+}
+
+// A move from head onto entry walks into a one-wide dead end holding enough
+// pearls to pay for the harpoon split at its end, with no dragon inside.
+template <class World>
+bool harpoon_entry_ok(Controller const& ct, World const& world, Position head, Position entry) {
+    if (ct.get_length() < 4 || ct.get_unit_count() >= ct.unit_limit - 1) return false;
+    Chamber c;
+    int pearls = 0;
+    if (analyze_chamber(ct, world, entry, head, pearls, &c) > CHAMBER_MAX || !c.linear()) return false;
+    if (pearls < HARPOON_MIN_PEARLS) return false;
+    for (int i = 0; i < c.n; ++i) {
+        Tile const* t = ct.get_tile(c.tiles[i]);
+        if (t && t->get_dragon()) return false;
+    }
+    return true;
+}
+
+} // namespace chamber
