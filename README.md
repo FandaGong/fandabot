@@ -1152,3 +1152,5 @@ do optimisations to the script to make it more efficient. for example, the absol
 
 
 claude shouldn't just parameter tune but introduce and copy strategies and optimisatios to the main code itself.
+
+i think the opponents i verse are too highly rated and it is hard for claude to get any useful information. how about selecting some opponents within 50 elo in front of me?
