@@ -1,1 +1,4 @@
 .unswbc-build
+
+studio_runs/
+__pycache__/

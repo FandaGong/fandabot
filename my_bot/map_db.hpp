@@ -93,6 +93,51 @@ inline constexpr const char* arena_gap_map =
     "AAAAAAAAAAA"
     ;
 
+// Autarky (autarky.map): 54x18, symmetry xy
+inline constexpr GapClass autarky_gaps[] = {{0, 0}, {1, 1}, {1, 5}, {1, 10}, {1, 500}};
+inline constexpr PortalEdge autarky_portals[] = {{4, 5, 'N', 0}, {4, 7, 'N', 1}, {4, 11, 'N', 3}, {4, 13, 'N', 2}, {13, 5, 'N', 4}, {13, 7, 'N', 7}, {13, 11, 'N', 5}, {13, 13, 'N', 6}, {40, 5, 'N', 7}, {40, 7, 'N', 4}, {40, 11, 'N', 6}, {40, 13, 'N', 5}, {49, 5, 'N', 3}, {49, 7, 'N', 2}, {49, 11, 'N', 0}, {49, 13, 'N', 1}};
+inline constexpr Spawn autarky_spawns[] = {{0, 0, 18, 2, 'N'}, {1, 1, 35, 15, 'S'}, {0, 2, 22, 2, 'S'}, {1, 3, 31, 15, 'N'}, {0, 4, 22, 17, 'E'}, {1, 5, 31, 0, 'W'}, {0, 6, 30, 6, 'W'}, {1, 7, 23, 11, 'E'}, {0, 8, 7, 1, 'W'}, {1, 9, 46, 16, 'E'}, {0, 10, 7, 15, 'W'}, {1, 11, 46, 2, 'E'}};
+inline constexpr const char* autarky_edges =
+    "411111111111111111414111111111111141411111111111111111"
+    "300000000000000000340000000000000013300000000000000000"
+    "300000000000000000330000000000000003300000000000000000"
+    "300411300000411300000000000000000000000411300000411300"
+    "300300300000300300000000000000000000000300300000300300"
+    "300320300000320300000000000000000000000320300000320300"
+    "300111000000111000000000000000000000000111000000111000"
+    "300020000000020000330000000000000003300020000000020000"
+    "300000000000000000330000000000000003300000000000000000"
+    "300000000000000000330000000000000003300000000000000000"
+    "300000000000000000330000000000000003300000000000000000"
+    "300020000000020000000000000000000000000020000000020000"
+    "300411300000411300000000000000000000000411300000411300"
+    "300320300000320300000000000000000000000320300000320300"
+    "300300300000300300000000000000000000000300300000300300"
+    "300111000000111000330000000000000003300111000000111000"
+    "300000000000000000330000000000000003300000000000000000"
+    "300000000000000000313000000000000040300000000000000000"
+    ;
+inline constexpr const char* autarky_gap_map =
+    "EEAAAAAAAAAAAAAAAABCAAAAAAEAAAAAAACBAAAAAAAAAAAAAAAAEE"
+    "EEAAAAAAAAAAAAAAAABDAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAEE"
+    "EEAAAAAAAAAAAAAAAAAAAAAAAAEAAEAAAAAAAAAAAAAAAAAAAAAAEE"
+    "EEAAAAAAAAAAAAAAAAAAAAAAAEAAAAAEAAAAAAAAAAAAAAAAAAAAEE"
+    "EEAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAEE"
+    "EEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAEE"
+    "EEAAAAEEEEEEAAAAAAAAEAAEAEAAEAAAAAAAAAAAAAEEEEEEAAAAEE"
+    "EEAAAAEEEEEEAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAEEEEEEAAAAEE"
+    "EEAAAAEEEEEEAAAAAAAAAAAAEAAEAAAEAAAAAAAAAAEEEEEEAAAAEE"
+    "EEAAAAEEEEEEAAAAAAAAAAEAAAEAAEAAAAAAAAAAAAEEEEEEAAAAEE"
+    "EEAAAAEEEEEEAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAEEEEEEAAAAEE"
+    "EEAAAAEEEEEEAAAAAAAAAAAAAEAAEAEAAEAAAAAAAAEEEEEEAAAAEE"
+    "EEAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEE"
+    "EEAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAEE"
+    "EEAAAAAAAAAAAAAAAAAAAAEAAAAAEAAAAAAAAAAAAAAAAAAAAAAAEE"
+    "EEAAAAAAAAAAAAAAAAAAAAAAEAAEAAAAAAAAAAAAAAAAAAAAAAAAEE"
+    "EEAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAADBAAAAAAAAAAAAAAAAEE"
+    "EEAAAAAAAAAAAAAAAABCAAAAAAAEAAAAAACBAAAAAAAAAAAAAAAAEE"
+    ;
+
 // Big Empty (big_empty.map): 64x64, symmetry xy
 inline constexpr GapClass big_empty_gaps[] = {{1, 750}};
 inline constexpr Spawn big_empty_spawns[] = {{0, 0, 13, 14, 'W'}, {1, 1, 50, 49, 'E'}, {0, 2, 18, 17, 'W'}, {1, 3, 45, 46, 'E'}, {0, 4, 8, 11, 'W'}, {1, 5, 55, 52, 'E'}};
@@ -380,6 +425,47 @@ inline constexpr const char* devil_gap_map =
     "AAAAAAFFAEEAAAAAAAAAAEEAFFAAAAAA"
     "AAAAAAFFAEEAAAAAAAAAAEEAFFAAAAAA"
     "AAAAABFFBEEAAAABBAAAAEEBFFBAAAAA"
+    ;
+
+// Prisoners Dilemma (prisoners_dilemma.map): 32x16, symmetry xy
+inline constexpr GapClass prisoners_dilemma_gaps[] = {{0, 0}, {1, 1}, {150, 250}, {480, 490}};
+inline constexpr PortalEdge prisoners_dilemma_portals[] = {{5, 4, 'N', 3}, {5, 11, 'N', 1}, {9, 5, 'N', 0}, {9, 12, 'N', 2}, {22, 4, 'N', 3}, {22, 11, 'N', 1}, {26, 5, 'N', 0}, {26, 12, 'N', 2}};
+inline constexpr Spawn prisoners_dilemma_spawns[] = {{0, 0, 14, 2, 'N'}, {1, 1, 17, 13, 'S'}, {0, 2, 3, 6, 'E'}, {1, 3, 28, 9, 'W'}, {0, 4, 3, 12, 'E'}, {1, 5, 28, 3, 'W'}};
+inline constexpr const char* prisoners_dilemma_edges =
+    "41111111111111441441111111111111"
+    "30000000000000330330000000000000"
+    "30000000000000330330041130000000"
+    "30000000411300330330030030000000"
+    "30000200300300000000032030000000"
+    "30000000320300000000011100200000"
+    "30000000111000000000000000000000"
+    "30000000000000000000000000000000"
+    "30000000000000000000000000000000"
+    "30000000000000000000000000000000"
+    "30000000000000000000041130000000"
+    "30000200411300000000032030000000"
+    "30000000320300330330030030200000"
+    "30000000300300330330011100000000"
+    "30000000111000330330000000000000"
+    "30000000000000330330000000000000"
+    ;
+inline constexpr const char* prisoners_dilemma_gap_map =
+    "AAAAAAAAAAAAAABDDBAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAABDDBAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAABDDBAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAACADDACAAAAAAAAAAAAA"
+    "AAAAAAAAAAAACCADDACCAAAAAAAAAAAA"
+    "AAAAAAAAAAAACCADDACCAAAAAAAAAAAA"
+    "AAAAAAAAAAAACCADDACCCAAAAAAAAAAA"
+    "AAAAAAAAAAACCCADDACCCCAAAAAAAAAA"
+    "AAAAAAAAAACCCCADDACCCAAAAAAAAAAA"
+    "AAAAAAAAAAACCCADDACCAAAAAAAAAAAA"
+    "AAAAAAAAAAAACCADDACCAAAAAAAAAAAA"
+    "AAAAAAAAAAAACCADDACCAAAAAAAAAAAA"
+    "AAAAAAAAAAAAACADDACAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAABDDBAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAABDDBAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAABDDBAAAAAAAAAAAAAA"
     ;
 
 // Queen Of Spades (queen_of_spades.map): 25x35, symmetry xy
@@ -726,10 +812,12 @@ inline constexpr const char* trophy_gap_map =
 inline constexpr MapInfo kMaps[] = {
     {"colosseum", "Colosseum", 16, 16, 'R', colosseum_edges, colosseum_gap_map, colosseum_gaps, 8, colosseum_portals, 2, colosseum_spawns},
     {"arena", "Arena", 11, 11, 'R', arena_edges, arena_gap_map, arena_gaps, 0, nullptr, 2, arena_spawns},
+    {"autarky", "Autarky", 54, 18, 'R', autarky_edges, autarky_gap_map, autarky_gaps, 16, autarky_portals, 12, autarky_spawns},
     {"big_empty", "Big Empty", 64, 64, 'R', big_empty_edges, big_empty_gap_map, big_empty_gaps, 0, nullptr, 6, big_empty_spawns},
     {"default", "Default", 32, 32, 'R', default_edges, default_gap_map, default_gaps, 24, default_portals, 8, default_spawns},
     {"default_small", "Default Small", 16, 16, 'R', default_small_edges, default_small_gap_map, default_small_gaps, 0, nullptr, 4, default_small_spawns},
     {"devil", "Devil", 32, 16, 'X', devil_edges, devil_gap_map, devil_gaps, 0, nullptr, 6, devil_spawns},
+    {"prisoners_dilemma", "Prisoners Dilemma", 32, 16, 'R', prisoners_dilemma_edges, prisoners_dilemma_gap_map, prisoners_dilemma_gaps, 8, prisoners_dilemma_portals, 6, prisoners_dilemma_spawns},
     {"queen_of_spades", "Queen Of Spades", 25, 35, 'R', queen_of_spades_edges, queen_of_spades_gap_map, queen_of_spades_gaps, 4, queen_of_spades_portals, 4, queen_of_spades_spawns},
     {"schooltime", "Schooltime", 60, 40, 'X', schooltime_edges, schooltime_gap_map, schooltime_gaps, 24, schooltime_portals, 6, schooltime_spawns},
     {"stronghold", "stronghold", 48, 24, 'R', stronghold_edges, stronghold_gap_map, stronghold_gaps, 8, stronghold_portals, 4, stronghold_spawns},

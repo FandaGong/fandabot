@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Plays bot X against bot Y on every map, from both sides, and tabulates results.
 
-    python3 tools/eval_maps.py my_bot path/to/baseline [-n GAMES_PER_SIDE] [-m map1,map2] [-j JOBS]
+    python3 tools/eval_maps.py my_bot path/to/baseline [-n GAMES_PER_SIDE] [-m map1,map2] [-j JOBS] [--seed S]
+
+With --seed, game k on a map uses seed S+k for BOTH sides, so each pair is an exact mirror.
 """
 import argparse, glob, os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
@@ -11,6 +13,7 @@ p.add_argument("x"); p.add_argument("y")
 p.add_argument("-n", type=int, default=2)
 p.add_argument("-m", default="")
 p.add_argument("-j", type=int, default=max(1, (os.cpu_count() or 2) - 1))
+p.add_argument("--seed", type=int, help="seed game k with S+k on both sides (mirror pairs)")
 a = p.parse_args()
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -26,7 +29,8 @@ for bot in (a.x, a.y):
 def play(task):
     m, x_is_a, k = task
     bots = [a.x, a.y] if x_is_a else [a.y, a.x]
-    out = subprocess.run(["unswbc", "run", "--no-replay", m, *bots], capture_output=True, text=True, timeout=600)
+    seed = ["--seed", str(a.seed + k)] if a.seed is not None else []
+    out = subprocess.run(["unswbc", "run", "--no-replay", *seed, m, *bots], capture_output=True, text=True, timeout=600)
     txt = out.stdout + out.stderr
     line = next((l for l in txt.splitlines()[::-1] if re.search(r"wins|draw", l)), "?")
     win = re.search(r"team (A|B) wins", line)

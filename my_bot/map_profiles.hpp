@@ -108,6 +108,14 @@ inline Profile big_empty() {
     Profile p = known_base("big-empty-sweep");
     fountain_harvest(p);
     soft_pulls(p);
+    // Opp holds 60 units by r100 and eats 2x pearls with 98% coverage; match
+    // their swarm rate instead of capping at 30.
+    p.max_units = 56;
+    p.split_len_mid = 5;
+    p.split_len_large = 6;
+    // Lost longest 35 vs 38 with 989 total vs 376: stop splitting earlier so the
+    // surviving swarm converts pearls into length.
+    p.split_until_round = 340;
     return p;
 }
 
@@ -118,6 +126,7 @@ inline Profile devil() {
     Profile p = known_base("devil-own-half");
     strong_planner(p);
     own_side(p);
+    p.kamikaze_min_units = 6;
     return p;
 }
 
@@ -138,6 +147,10 @@ inline Profile schooltime() {
     Profile p = known_base("schooltime-rooms");
     strong_planner(p);
     soft_pulls(p);
+    // Round-limit loss to a 53-long dragon while we ran 64 dragons of avg
+    // length 6 (564 splits, 503 deaths): the longest dragon wins, so grow
+    // fewer, longer dragons and stop feeding the swarm early.
+    p.split_until_round = 300;
     return p;
 }
 
@@ -171,6 +184,24 @@ inline Profile trophy() {
     return p;
 }
 
+// Autarky (54x18) and Prisoners Dilemma (32x16): were on the general profile
+// (blind opening, no head-contact avoidance) and lost/died to walls at the edges.
+inline Profile autarky() {
+    Profile p = known_base("autarky-own-half");
+    strong_planner(p);
+    own_side(p);
+    // Opp barely fights here and wins on longest dragon (59 vs our 10 with an
+    // avg-4 swarm): stop splitting so the starting dragons keep growing.
+    p.max_units = 6;
+    return p;
+}
+
+inline Profile prisoners_dilemma() {
+    Profile p = known_base("prisoners-dilemma");
+    strong_planner(p);
+    return p;
+}
+
 }  // namespace profiles
 
 inline Profile const* profile_for(char const* key) {
@@ -187,6 +218,8 @@ inline Profile const* profile_for(char const* key) {
         {"stronghold", profiles::stronghold},
         {"trauma", profiles::trauma},
         {"trophy", profiles::trophy},
+        {"autarky", profiles::autarky},
+        {"prisoners_dilemma", profiles::prisoners_dilemma},
     };
     constexpr std::size_t n = sizeof(table) / sizeof(table[0]);
     static Profile cache[n];
