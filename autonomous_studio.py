@@ -139,11 +139,42 @@ def load_state():
     st.setdefault("skip_maps", [])    # map ids won comfortably vs the focus opponent
     st.setdefault("consecutive_reverts", 0)  # stagnation strikes; >= 3 escalates the prompt
     st.setdefault("consecutive_rejects", 0)  # local rejections in a row; every 2 add a strike
+    st.setdefault("carryover", [])    # loss digests from a final (evaluation-only) batch, for the next claude run
+    st.setdefault("internal_elo", None)
+    st.setdefault("peak_internal_elo", None)
+    st.setdefault("elo_history", [])  # [{"cycle", "elo", "opp", "delta"}]
     return st
 
 
 def save_state(st):
     json.dump(st, open(STATE, "w"), indent=1)
+
+
+def update_elo(current_elo: float, opp_elo: float, outcomes: list, k_base: float = 32.0) -> tuple:
+    """
+    Computes Elo update over a batch of games against a single opponent.
+    outcomes: list of 'WIN', 'LOSS', 'DRAW'
+    Returns: (new_elo, delta)
+    """
+    if not outcomes:
+        return current_elo, 0.0
+
+    # Scale K-factor by batch size so large batches don't cause wild swings:
+    # effective_k = k_base / sqrt(n)
+    effective_k = k_base / (len(outcomes) ** 0.5)
+
+    # Expected score per game against opponent
+    expected_per_game = 1.0 / (1.0 + 10.0 ** ((opp_elo - current_elo) / 400.0))
+
+    total_delta = 0.0
+    score_map = {"WIN": 1.0, "DRAW": 0.5, "LOSS": 0.0}
+
+    for outcome in outcomes:
+        actual = score_map.get(outcome, 0.0)
+        total_delta += effective_k * (actual - expected_per_game)
+
+    new_elo = round(current_elo + total_delta, 1)
+    return new_elo, round(total_delta, 1)
 
 
 def slug(name):
@@ -167,6 +198,8 @@ def choose_focus(api, me, st, a):
     """Keep one opponent for a.focus cycles so before/after batches are comparable;
     move on early once we beat it (>= half the maps)."""
     f = st["focus"]
+    if f and st.get("pending"):
+        return f  # the submitted change must be judged against this same opponent first
     if f and f["cycles"] < a.focus and not f.get("beaten") and f.get("reverts", 0) < 2:
         return f
     if f and f.get("reverts", 0) >= 2:
@@ -896,6 +929,16 @@ def cycle(api, me, a):
     os.makedirs(run_dir, exist_ok=True)
     log(f"=== cycle {st['cycle']} -> {os.path.relpath(run_dir, ROOT)}")
 
+    if st["internal_elo"] is None:
+        try:
+            server_elo = api.get("/me")["team"].get("elo")
+        except Exception:  # noqa: BLE001
+            server_elo = None
+        st["internal_elo"] = float(server_elo) if server_elo is not None else 1500.0
+        st["peak_internal_elo"] = st["internal_elo"]
+        log(f"  internal elo initialised at {st['internal_elo']:.0f}")
+        save_state(st)
+
     live = sync_maps(api)
     if a.battles:
         focus = st["focus"] or {"id": None, "name": "?", "cycles": 0}
@@ -933,6 +976,14 @@ def cycle(api, me, a):
                                                      if g.outcome == "WIN" and g.margin >= a.safe_margin})
     results = "\n".join(f"- {g.map}: {g.outcome} (longest-dragon margin {g.margin:+d})" for g in games)
     log(f"  {wins}/{len(games)} won vs {focus['name']}\n{results}")
+    if focus.get("elo") is not None:
+        new_elo, delta = update_elo(st["internal_elo"], float(focus["elo"]), [g.outcome for g in games])
+        st["internal_elo"] = new_elo
+        st["peak_internal_elo"] = max(st["peak_internal_elo"] or new_elo, new_elo)
+        st["elo_history"].append({"cycle": st["cycle"], "elo": new_elo, "opp": focus["name"], "delta": delta})
+        log(f"  internal elo {new_elo:.0f} ({delta:+.1f} vs {focus['name']} @ {focus['elo']}), "
+            f"peak {st['peak_internal_elo']:.0f}")
+        results += f"\n(internal elo now {new_elo:.0f}, {delta:+.1f} this batch; peak {st['peak_internal_elo']:.0f})"
     with open(os.path.join(run_dir, "report.md"), "w") as f:
         f.write(f"# cycle {st['cycle']} vs {focus['name']}\n\n{results}\n\n" + "\n\n".join(g.text for g in games) + "\n")
     eval_note = evaluate_pending(api, st, games, stamp, a)
@@ -940,12 +991,21 @@ def cycle(api, me, a):
 
     if a.no_claude:
         return True
-    if not a.battles and (focus["cycles"] >= a.focus or focus["beaten"] or focus.get("reverts", 0) >= 2):
-        # this batch only judged the last change; rotate so the next change starts fresh vs a new opponent
+    losses = sorted((g for g in games if g.outcome != "WIN"), key=lambda g: (g.outcome == "DRAW", g.margin))
+    if (not a.battles and (focus["cycles"] >= a.focus or focus.get("reverts", 0) >= 2
+                           or (focus["beaten"] and not losses))):
+        # this batch only judged the last change; rotate so the next change starts fresh vs a new opponent.
+        # Its losses still get reviewed: they go into the next claude run.
         log(f"  done with {focus['name']} ({'beaten' if focus['beaten'] else f'{a.focus} cycles'}); "
-            "rotating opponent next cycle")
+            "rotating opponent next cycle"
+            + (f"; carrying {min(len(losses), a.max_digests)} loss digest(s) into the next review" if losses else ""))
+        st["carryover"] = [f"(vs {focus['name']}, previous opponent) " + g.text for g in losses[:a.max_digests]]
+        save_state(st)
         return True
-    if wins == len(games) and not a.always_improve:
+    if focus["beaten"] and losses:
+        log(f"  beat {focus['name']} overall but lost {len(losses)} map(s); reviewing those before rotating")
+    carry = st["carryover"]
+    if wins == len(games) and not carry and not a.always_improve:
         log("  won every game; skipping claude this cycle")
         try_evolved(api, st, run_dir, stamp, games, a)
         return True
@@ -956,8 +1016,11 @@ def cycle(api, me, a):
     baseline = os.path.join(run_dir, "baseline_bot")
     snapshot(baseline)
     # most severe first: losses before draws, then by longest-dragon margin (worst first)
-    worst = sorted((g for g in games if g.outcome != "WIN"), key=lambda g: (g.outcome == "DRAW", g.margin))
+    worst = losses
     digests = "\n\n".join(g.text for g in worst[:a.max_digests])
+    if carry:
+        digests += ("\n\n## Unreviewed losses from the previous opponent's final batch\n"
+                    + "\n\n".join(carry[:3]))
     if len(worst) > a.max_digests:
         digests += (f"\n\n[{len(worst) - a.max_digests} additional game digests omitted for brevity; "
                     f"see {os.path.relpath(os.path.join(run_dir, 'report.md'), ROOT)} for full logs]")
@@ -976,6 +1039,8 @@ def cycle(api, me, a):
         prompt = ESCALATION.format(n=st["consecutive_reverts"]) + prompt
     if os.path.exists(SCOPE):
         os.remove(SCOPE)
+    st["carryover"] = []  # handed to claude now
+    save_state(st)
     try:
         summary, cost = run_claude(prompt, run_dir, baseline, a)
     except subprocess.TimeoutExpired:
