@@ -54,6 +54,13 @@ struct Profile {
     double head_near_fraction = 0.1739;   // fraction of that cost for ending two steps away
     int head_contact_min_len = 4;      // shorter dragons are hunters and ignore the penalty
     bool evasion_split = true;         // split (standing still) when an enemy head is adjacent
+    // Squeeze (squeeze.hpp): move our body across an enemy head's last exit.
+    // On by default (not part of the original bot): 186-170-4 vs the bot
+    // without it over 3x120 mirrored games, best on Devil and Schooltime.
+    bool squeeze = true;
+    int squeeze_trade_max_len = 3;     // longest dragon that may squeeze where the head can ram it
+    // Teamwork: score cost of a step onto an allied head's last free exit.
+    double ally_cut_penalty = 60000.0;
 
     // Multipliers on the general engine's score terms.
     double center_rush = 1.205;
@@ -72,6 +79,41 @@ struct Profile {
     // expected pearls, eat them, then split at the end so the child (the rear
     // segments, facing back out) escapes. 0 disables.
     int pit_harvest_min_pearls = 0;
+    // Harpoon (chamber_tactics.hpp): pearls a one-wide dead end must hold
+    // before a long worker walks in (its 2-long head is left behind there).
+    int harpoon_min_pearls = 3;
+    // Portal guillotine: an expendable worker (length <= max_len) camps the
+    // exit of a portal that a visibly longer enemy head (by min_gain) stands
+    // at. Coming through, it rams our head (an up-trade) or our neck (it dies).
+    // Pearl/spawner/frontier distances follow portals to their real exits
+    // (identified maps). Off: the old step onto the tile beside a portal edge.
+    bool portal_distances = true;
+    double guillotine_bonus = 12000.0;
+    int guillotine_max_len = 3;
+    int guillotine_min_gain = 2;
+
+    // King & Hive. The longest dragon the beacon knows of (the King) never
+    // splits except to survive, grazes only open water and, late on and well
+    // ahead, coils on its own tail to run the clock; every other dragon is a
+    // worker that splits, harvests pockets and keeps clear of the King.
+    bool king = true;
+    int king_from_round = 100;           // crown + beacon from here (endgame champion from 380 regardless)
+    int king_min_len = 8;                // shorter dragons are never crowned
+    int king_space_margin = 8;           // King enters no region smaller than its length + this
+    double king_eject_child_frac = 1.0;  // doomed King's split: child = frac * length (>= 1 means length - 2)
+    double king_repel = 6000.0;          // worker penalty for ending within 2 of the King's head or path
+    int tail_rule_min_len = 10;          // workers this long (the King always) never cut off their tail
+    int ouroboros_from_round = 350;      // King stops hunting and coils from here...
+    int ouroboros_margin = 4;            // ...when this much longer than any enemy it has seen
+    int ouroboros_min_len = 12;
+
+    bool operator==(Profile const&) const = default;
+    // Same behaviour, whatever the name.
+    bool same_settings(Profile const& o) const {
+        Profile a = *this, b = o;
+        a.name = b.name = nullptr;
+        return a == b;
+    }
 };
 
 // Map-specific profiles live in map_profiles.hpp.
@@ -217,6 +259,12 @@ public:
 
     Profile const& profile() const { return *profile_; }
     bool map_known() const { return state_ == State::Known; }
+    // Still narrowing down candidates (a fresh split child re-detects).
+    bool detecting() const { return state_ == State::Detecting; }
+    // The profile in use is final: the map is known or ruled out, or every
+    // remaining candidate plays the same settings (e.g. a child born in the
+    // pens Stronghold and Trauma share, which may never see their mazes).
+    bool settled() const { return state_ != State::Detecting || shared_profile_; }
     // True only once this exact map (maps/ file name) has been identified.
     bool on_map(char const* key) const {
         return state_ == State::Known && std::strcmp(map_.info->key, key) == 0;
@@ -371,7 +419,21 @@ private:
             target_ = -1;
             return;
         }
-        if (num_candidates_ == 1 && state_ == State::Detecting) identify(ct, mapdb::kMaps[candidates_[0]]);
+        if (num_candidates_ == 1 && state_ == State::Detecting) {
+            identify(ct, mapdb::kMaps[candidates_[0]]);
+            return;
+        }
+        if (state_ == State::Detecting) {
+            // Candidates that all play the same settings can use them now;
+            // map knowledge still waits for identification.
+            Profile const* shared = profile_for(mapdb::kMaps[candidates_[0]].key);
+            for (int c = 1; shared && c < num_candidates_; ++c) {
+                Profile const* p = profile_for(mapdb::kMaps[candidates_[c]].key);
+                if (!p || !p->same_settings(*shared)) shared = nullptr;
+            }
+            shared_profile_ = shared != nullptr;
+            profile_ = shared ? shared : &general_profile();
+        }
     }
 
     void identify(Controller const& ct, mapdb::MapInfo const& m) {
@@ -557,6 +619,7 @@ private:
 
     bool initialised_ = false;
     State state_ = State::Detecting;
+    bool shared_profile_ = false;
     bool just_identified_ = false;
     bool just_lost_ = false;
     int candidates_[mapdb::kNumMaps] = {};

@@ -32,9 +32,6 @@ using unswbc::Tile;
 
 constexpr int CHAMBER_MAX = 16;
 constexpr int OPEN = CHAMBER_MAX + 1;
-// The 2-long head a harpoon leaves behind dies in the pit, so the pit must
-// hold 3+ pearls for the child to come out longer than the dragon went in.
-constexpr int HARPOON_MIN_PEARLS = 3;
 
 struct Chamber {
     int n = 0;
@@ -277,15 +274,16 @@ Decision plan(Controller const& ct, World const& world) {
     return none;
 }
 
-// A move from head onto entry walks into a one-wide dead end holding enough
-// pearls to pay for the harpoon split at its end, with no dragon inside.
+// A move from head onto entry walks into a one-wide dead end holding at
+// least min_pearls, with no dragon inside. The 2-long head left behind dies in
+// the pit, so min_pearls >= 3 brings the child out longer than we went in.
 template <class World>
-bool harpoon_entry_ok(Controller const& ct, World const& world, Position head, Position entry) {
+bool harpoon_entry_ok(Controller const& ct, World const& world, Position head, Position entry, int min_pearls) {
     if (ct.get_length() < 4 || ct.get_unit_count() >= ct.unit_limit - 1) return false;
     Chamber c;
     int pearls = 0;
     if (analyze_chamber(ct, world, entry, head, pearls, &c) > CHAMBER_MAX || !c.linear()) return false;
-    if (pearls < HARPOON_MIN_PEARLS) return false;
+    if (pearls < min_pearls) return false;
     for (int i = 0; i < c.n; ++i) {
         Tile const* t = ct.get_tile(c.tiles[i]);
         if (t && t->get_dragon()) return false;

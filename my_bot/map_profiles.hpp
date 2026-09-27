@@ -116,6 +116,9 @@ inline Profile big_empty() {
     // Lost longest 35 vs 38 with 989 total vs 376: stop splitting earlier so the
     // surviving swarm converts pearls into length.
     p.split_until_round = 340;
+    // King & Hive lost here (3/10 vs 6/10 on the same seeds): the open board
+    // rewards the swarm's coverage over a non-splitting King.
+    p.king = false;
     return p;
 }
 
@@ -138,6 +141,8 @@ inline Profile queen_of_spades() {
     Profile p = known_base("queen-pockets");
     strong_planner(p);
     own_side(p);
+    // Portal-aware distances lost here (6/12 vs 10/12 with the old step).
+    p.portal_distances = false;
     return p;
 }
 
@@ -151,6 +156,8 @@ inline Profile schooltime() {
     // length 6 (564 splits, 503 deaths): the longest dragon wins, so grow
     // fewer, longer dragons and stop feeding the swarm early.
     p.split_until_round = 300;
+    // King & Hive: 5/10 vs 7/10 without it, though its longest grew 26 -> 28.
+    p.king = false;
     return p;
 }
 
@@ -162,6 +169,9 @@ inline Profile stronghold() {
     Profile p = known_base("stronghold-pit");
     fountain_harvest(p);
     own_side(p);
+    // The pen's only exit is a portal: portal-aware distances pulled dragons
+    // at it (3/6 vs 5/6). Trauma matches, so the shared pen profile holds.
+    p.portal_distances = false;
     return p;
 }
 
@@ -171,6 +181,11 @@ inline Profile trauma() {
     Profile p = known_base("trauma-pit");
     fountain_harvest(p);
     own_side(p);
+    // As Stronghold (2/6 vs 6/6 with the old step).
+    p.portal_distances = false;
+    // Sparing a boxed ally in the one-wide trees sends the mover somewhere
+    // worse: 4/16 with the ally-cut penalty vs 8/16 without.
+    p.ally_cut_penalty = 0;
     return p;
 }
 
@@ -181,6 +196,8 @@ inline Profile trophy() {
     Profile p = known_base("trophy-cup");
     fountain_harvest(p);
     soft_pulls(p);
+    // The cup's portal exit is blind: 7/12 vs 9/12 with the old step.
+    p.portal_distances = false;
     return p;
 }
 
@@ -193,12 +210,30 @@ inline Profile autarky() {
     // Opp barely fights here and wins on longest dragon (59 vs our 10 with an
     // avg-4 swarm): stop splitting so the starting dragons keep growing.
     p.max_units = 6;
+    // King & Hive: 5/10 vs 10/10 without it; with max_units 6 every dragon
+    // already grows, and a King that never sheds gets rammed.
+    p.king = false;
+    return p;
+}
+
+// Slithery Fight (63x27): long snaking kelp walls, two portal pairs at the
+// edges. Until map_db.hpp was regenerated the map was never identified (its
+// entry was missing from kMaps), so dragons played blind on the general
+// profile. Identified, the general settings did badly (1/6); the shared
+// known-map base with the strong planner and the King won 10/14 vs 6/14,
+// longest 24 vs 17 (the King-off variants: 3/6).
+inline Profile slithery_fight() {
+    Profile p = known_base("slithery-planner");
+    strong_planner(p);
     return p;
 }
 
 inline Profile prisoners_dilemma() {
     Profile p = known_base("prisoners-dilemma");
     strong_planner(p);
+    // The anchor pendulum farms its lane by shedding its head at the kelp;
+    // a never-split King would stop it.
+    p.king = false;
     return p;
 }
 
@@ -220,6 +255,7 @@ inline Profile const* profile_for(char const* key) {
         {"trophy", profiles::trophy},
         {"autarky", profiles::autarky},
         {"prisoners_dilemma", profiles::prisoners_dilemma},
+        {"slithery_fight", profiles::slithery_fight},
     };
     constexpr std::size_t n = sizeof(table) / sizeof(table[0]);
     static Profile cache[n];

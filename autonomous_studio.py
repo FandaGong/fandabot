@@ -185,12 +185,19 @@ def sync_maps(api):
     """Write any live server map missing from maps/ so local testing covers it."""
     maps = api.get("/maps")
     live = [m for m in maps if m.get("active", True)]
+    added = False
     for m in live:
         path = os.path.join(ROOT, "maps", slug(m["name"]) + ".map")
         if m.get("mapText") and not os.path.exists(path):
             with open(path, "w") as f:
                 f.write(m["mapText"])
             log(f"  synced new map {m['name']} -> maps/{os.path.basename(path)}")
+            added = True
+    if added:
+        # Without this the bot never identifies the new map (no map knowledge, no profile).
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "gen_map_db.py")], cwd=ROOT,
+                           capture_output=True, text=True)
+        log(f"  map_db: {(r.stdout + r.stderr).strip()}")
     return live
 
 

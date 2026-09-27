@@ -925,6 +925,7 @@ inline constexpr MapInfo kMaps[] = {
     {"prisoners_dilemma", "Prisoners Dilemma", 32, 16, 'R', prisoners_dilemma_edges, prisoners_dilemma_gap_map, prisoners_dilemma_gaps, 8, prisoners_dilemma_portals, 6, prisoners_dilemma_spawns},
     {"queen_of_spades", "Queen Of Spades", 25, 35, 'R', queen_of_spades_edges, queen_of_spades_gap_map, queen_of_spades_gaps, 4, queen_of_spades_portals, 4, queen_of_spades_spawns},
     {"schooltime", "Schooltime", 60, 40, 'X', schooltime_edges, schooltime_gap_map, schooltime_gaps, 24, schooltime_portals, 6, schooltime_spawns},
+    {"slithery_fight", "Slithery Fight", 63, 27, 'R', slithery_fight_edges, slithery_fight_gap_map, slithery_fight_gaps, 4, slithery_fight_portals, 14, slithery_fight_spawns},
     {"stronghold", "stronghold", 48, 24, 'R', stronghold_edges, stronghold_gap_map, stronghold_gaps, 8, stronghold_portals, 4, stronghold_spawns},
     {"trauma", "Trauma", 48, 24, 'R', trauma_edges, trauma_gap_map, trauma_gaps, 12, trauma_portals, 4, trauma_spawns},
     {"trophy", "Trophy", 25, 25, 'X', trophy_edges, trophy_gap_map, trophy_gaps, 2, trophy_portals, 4, trophy_spawns},
