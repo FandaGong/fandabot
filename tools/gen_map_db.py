@@ -3,6 +3,7 @@
 
 Run from the repo root after adding or changing maps:
     python3 tools/gen_map_db.py
+    python3 tools/gen_map_db.py --check   # exit 1 if map_db.hpp is out of date
 
 Each map gets a stable key (its file name without extension). map_profiles.hpp
 refers to maps by that key, so a map without a profile falls back to the
@@ -27,7 +28,8 @@ def edge_code(t):
     return {0: 0, 1: 1, 2: 2}[t]
 
 
-def main():
+def render():
+    """(map_db.hpp text, number of maps) for everything in maps/."""
     maps = load_all(os.path.join(ROOT, "maps"))
     out = []
     w = out.append
@@ -109,10 +111,29 @@ def main():
     w("inline constexpr int kNumMaps = sizeof(kMaps) / sizeof(kMaps[0]);")
     w("")
     w("}  // namespace mapdb")
+    return "\n".join(out) + "\n", len(maps)
+
+
+def is_current():
+    """True if map_db.hpp matches maps/ (a stale one silently loses maps: detection never
+    identifies them and their profiles never apply)."""
+    text, _ = render()
+    return os.path.exists(OUT) and open(OUT).read() == text
+
+
+def main():
+    if "--check" in sys.argv[1:]:
+        if is_current():
+            print(f"{OUT} is up to date")
+            return 0
+        print(f"{OUT} is OUT OF DATE with maps/: run python3 tools/gen_map_db.py")
+        return 1
+    text, n = render()
     with open(OUT, "w") as f:
-        f.write("\n".join(out) + "\n")
-    print(f"wrote {OUT} ({len(maps)} maps)")
+        f.write(text)
+    print(f"wrote {OUT} ({n} maps)")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

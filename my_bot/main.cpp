@@ -3,9 +3,11 @@
 #include "map_strategy.hpp"
 #include "map_profiles.hpp"
 #include "chamber_tactics.hpp"
+#include "squeeze.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -167,6 +169,141 @@ static HyperParams g_params;
 // ---------------------------------------------------------------------------
 static uint8_t g_bfs_visited[MAX_TILES];
 
+// One step on the move graph: through a portal to its real exit once the map
+// is identified (stepping to the tile geometrically beside a portal edge is
+// wrong; the head comes out at the partner edge). Without map knowledge a
+// portal's exit is unknown, so it is not a step. False for kelp.
+bool graph_step(Controller const& ct, Position p, Direction d, Position& out) {
+    Tile const* t = ct.get_tile(p);
+    if ((t && !t->get_edge(d).is_passable()) || g_macro.is_kelp(p, d)) return false;
+    bool const portal = t ? t->get_edge(d).is_portal() : g_macro.is_portal(p, d);
+    if (!portal) {
+        out = p.add_dir(d);
+        return true;
+    }
+    if (!g_strat.map_known()) return false;
+    auto const& km = g_strat.known();
+    int const n = km.next[km.idx(p.x, p.y) * 4 + mapstrat::detail::dir_index(d)];
+    if (n < 0) return false;
+    out = Position(n % km.w, n / km.w);
+    return true;
+}
+
+// a and b are one step apart on the move graph (portals included).
+bool graph_adjacent(Controller const& ct, Position a, Position b) {
+    for (Direction d : Direction::get_direction_list()) {
+        Position n;
+        if (graph_step(ct, a, d, n) && n == b) return true;
+    }
+    return false;
+}
+
+// Guillotine guard: collision is checked on a portal's landing tile, so
+// entering a portal whose exit we can see holds a dragon part is certain
+// death. False when the exit is unknown or out of sight.
+bool portal_exit_blocked(Controller const& ct, Position p, Direction d) {
+    Position land;
+    if (!graph_step(ct, p, d, land)) return false;
+    Tile const* t = ct.get_tile(land);
+    return t && t->get_dragon();
+}
+
+// A visible dragon part that no segment of its dragon faces: that dragon's
+// tail, which leaves when it moves. False if a neighbour is out of sight.
+bool is_tail_part(Controller const& ct, Position p) {
+    Tile const* t = ct.get_tile(p);
+    DragonPart const* part = t ? t->get_dragon() : nullptr;
+    if (!part || part->is_head()) return false;
+    for (Direction d : Direction::get_direction_list()) {
+        Position const n = p.add_dir(d);
+        Tile const* nt = ct.get_tile(n);
+        if (!nt) return false;
+        DragonPart const* np = nt->get_dragon();
+        if (np && np->get_id() == part->get_id() && !np->is_head() && n.add_dir(np->get_dir()) == p) return false;
+    }
+    return true;
+}
+
+// Our head landing on `land` (and our body on `also`, for a sprint) takes the
+// last free exit of an allied head: it dies on its next move unless it can
+// split. Boxed-in by their own team was 40% of our deaths in self-play, and a
+// third of those were an ally stepping onto the victim's last exit.
+bool cuts_off_ally(Controller const& ct, Position land, Position also = Position(-1, -1)) {
+    for (Tile const& tile : ct.get_tiles()) {
+        DragonPart const* a = tile.get_dragon();
+        if (!a || !a->is_head() || a->get_team() != ct.get_team() || a->get_id() == ct.get_id()) continue;
+        Position const ap = tile.get_position();
+        if (!graph_adjacent(ct, ap, land) && !(also.x >= 0 && graph_adjacent(ct, ap, also))) continue;
+        int exits = 0;
+        for (Direction d : Direction::get_direction_list()) {
+            if (!tile.get_edge(d).is_passable() || g_macro.is_kelp(ap, d)) continue;
+            Position x;
+            if (!graph_step(ct, ap, d, x)) { ++exits; break; }  // unknown portal exit: may be open
+            if (x == land || x == also) continue;
+            Tile const* xt = ct.get_tile(x);
+            if (!xt || !xt->get_dragon()) { ++exits; break; }
+        }
+        if (exits == 0) return true;
+    }
+    return false;
+}
+
+// A split child's head is our tail tile and it moves last this round, while
+// the parent stands still: it needs a step off our body onto a free tile (or
+// one a tail is about to leave). 499 children in 30 self-play games were born
+// with none and died on their first move, 437 of them the big L-2 piece.
+bool split_child_has_exit(Controller const& ct, Position const* body, int traced, int len) {
+    if (len < 2 || traced < len) return true;  // tail out of sight: can't tell
+    Position const tail = body[len - 1];
+    Tile const* tt = ct.get_tile(tail);
+    for (Direction d : Direction::get_direction_list()) {
+        if ((tt && !tt->get_edge(d).is_passable()) || g_macro.is_kelp(tail, d)) continue;
+        Position x;
+        if (!graph_step(ct, tail, d, x)) return true;  // unknown portal exit
+        if (std::find(body, body + len, x) != body + len) continue;
+        Tile const* xt = ct.get_tile(x);
+        if (!xt || !xt->get_dragon() || is_tail_part(ct, x)) return true;
+    }
+    return false;
+}
+
+// Move-graph distance (portals included) from `from` to each tile within
+// max_d, not through dragon parts; INF_DIST where not reached.
+static int16_t g_graph_dist[MAX_TILES];
+void graph_distances(Controller const& ct, Position from, int max_d, int w, int h) {
+    std::fill(g_graph_dist, g_graph_dist + w * h, static_cast<int16_t>(INF_DIST));
+    g_queue.clear();
+    int const s_idx = to_idx(from.x, from.y, w);
+    g_graph_dist[s_idx] = 0;
+    g_queue.push(s_idx, 0);
+    while (!g_queue.empty()) {
+        int const curr = g_queue.pop_val();
+        int const d = g_queue.pop_dist();
+        if (d >= max_d) continue;
+        Position const cpos(idx_x(curr, w), idx_y(curr, w));
+        for (Direction dir : Direction::get_direction_list()) {
+            Position nxt;
+            if (!graph_step(ct, cpos, dir, nxt)) continue;
+            int const nidx = to_idx(nxt.x, nxt.y, w);
+            if (g_graph_dist[nidx] != INF_DIST) continue;
+            Tile const* nt = ct.get_tile(nxt);
+            if (nt && nt->get_dragon()) continue;
+            g_graph_dist[nidx] = static_cast<int16_t>(d + 1);
+            g_queue.push(nidx, d + 1);
+        }
+    }
+}
+
+// Step for the pearl/spawner/frontier distance searches: the real move graph,
+// unless the profile keeps the old geometric step across portal edges.
+bool distance_step(Controller const& ct, Position p, Direction d, Position& out) {
+    if (g_strat.profile().portal_distances) return graph_step(ct, p, d, out);
+    Tile const* t = ct.get_tile(p);
+    if ((t && !t->get_edge(d).is_passable()) || g_macro.is_kelp(p, d)) return false;
+    out = p.add_dir(d);
+    return true;
+}
+
 int find_corridor_dist(Controller const& ct, Position start, const std::vector<Position>& targets, int w, int h) {
     if (targets.empty()) return INF_DIST;
 
@@ -188,12 +325,9 @@ int find_corridor_dist(Controller const& ct, Position start, const std::vector<P
 
         if (d >= 25) continue;
 
-        Tile const* t = ct.get_tile(cpos);
         for (Direction dir : Direction::get_direction_list()) {
-            if (g_macro.is_kelp(cpos, dir)) continue;
-            if (t && !t->get_edge(dir).is_passable()) continue;
-
-            Position nxt = cpos.add_dir(dir);
+            Position nxt;
+            if (!distance_step(ct, cpos, dir, nxt)) continue;
             int nidx = to_idx(nxt.x, nxt.y, w);
             if (g_bfs_visited[nidx]) continue;
 
@@ -226,13 +360,10 @@ int find_spawner_starvation_dist(Controller const& ct, Position start, int w, in
         if (d >= 22) return d;
 
         Position cpos(idx_x(curr, w), idx_y(curr, w));
-        Tile const* t = ct.get_tile(cpos);
 
         for (Direction dir : Direction::get_direction_list()) {
-            if (g_macro.is_kelp(cpos, dir)) continue;
-            if (t && !t->get_edge(dir).is_passable()) continue;
-
-            Position nxt = cpos.add_dir(dir);
+            Position nxt;
+            if (!distance_step(ct, cpos, dir, nxt)) continue;
             int nidx = to_idx(nxt.x, nxt.y, w);
             if (g_bfs_visited[nidx]) continue;
 
@@ -268,13 +399,10 @@ int find_frontier_dist(Controller const& ct, Position start, int round, int w, i
         if (d >= FRONTIER_DEPTH) continue;
 
         Position cpos(idx_x(curr, w), idx_y(curr, w));
-        Tile const* t = ct.get_tile(cpos);
 
         for (Direction dir : Direction::get_direction_list()) {
-            if (g_macro.is_kelp(cpos, dir)) continue;
-            if (t && !t->get_edge(dir).is_passable()) continue;
-
-            Position nxt = cpos.add_dir(dir);
+            Position nxt;
+            if (!distance_step(ct, cpos, dir, nxt)) continue;
             int nidx = to_idx(nxt.x, nxt.y, w);
             if (g_bfs_visited[nidx]) continue;
 
@@ -302,7 +430,7 @@ struct SpaceEvaluation {
 };
 
 SpaceEvaluation evaluate_space_safety(Controller const& ct, Position start, Direction move_dir, 
-                                     int my_len, int my_id, Position my_tail, int w, int h) {
+                                     int my_len, int my_id, Position my_tail, int w, int h, int space_cap = 60) {
     SpaceEvaluation result;
 
     Position curr = start;
@@ -368,7 +496,7 @@ SpaceEvaluation evaluate_space_safety(Controller const& ct, Position start, Dire
     g_bfs_visited[s_idx] = 1;
     g_queue.push(s_idx, 0);
 
-    while (!g_queue.empty() && result.total_space < 60) {
+    while (!g_queue.empty() && result.total_space < space_cap) {
         int curr_idx = g_queue.pop_val();
         g_queue.pop_dist();
         result.total_space++;
@@ -540,6 +668,7 @@ struct MoveCandidate {
     bool on_pearl = false;
     bool on_spawning_pearl = false;
     bool pit_harvest = false;
+    bool tail_ok = false;  // the tail (or open water) is reachable from the step
     double score = -1e9;
 };
 
@@ -562,6 +691,7 @@ static ChampionInfo g_champ;
 // dragon on Prisoners Dilemma is the anchor (see 4, anchor split gate).
 static int g_first_len = -1;
 static int g_lane_x = -1;  // head column on the first turn
+static int g_enemy_max_len = 0;  // most parts of one enemy dragon seen at once (a lower bound)
 
 // Map knowledge for chamber_tactics.hpp: this turn's vision first, then what
 // we remember (kelp, portals, pearls) or know from the identified map.
@@ -581,6 +711,15 @@ struct ChamberWorld {
     bool pearl(Position p) const {
         if (Tile const* t = ct.get_tile(p)) return t->has_pearl();
         return std::find(g_known_active_pearls.begin(), g_known_active_pearls.end(), p) != g_known_active_pearls.end();
+    }
+};
+// Map knowledge for squeeze.hpp: one step on the move graph, portals included.
+struct SqueezeWorld {
+    Controller const& ct;
+    squeeze::Step step(Position p, Direction d, Position& out) const {
+        Tile const* t = ct.get_tile(p);
+        if ((t && !t->get_edge(d).is_passable()) || g_macro.is_kelp(p, d)) return squeeze::Step::WALL;
+        return graph_step(ct, p, d, out) ? squeeze::Step::LAND : squeeze::Step::UNKNOWN;
     }
 };
 } // namespace
@@ -783,14 +922,28 @@ int main() {
                     lowest_friendly_id = part->get_id();
                 }
                 if (part->get_id() == my_id) {
-                    if (!part->is_head()) {
-                        my_body_segments.push_back(part->get_position());
-                        my_tail_pos = part->get_position();
-                    }
+                    if (!part->is_head()) my_body_segments.push_back(part->get_position());
                 } else {
                     allies.push_back(ds);
                 }
             }
+        }
+
+        // The tail is the end of the body walked from the head (tile order is
+        // row-major, not body order); unknown when the walk leaves our vision.
+        std::vector<Position> my_body(std::max(my_len, 1));
+        int const traced = chamber::trace_body(ct, my_body.data(), my_len);
+        if (traced == my_len && my_len > 1) my_tail_pos = my_body[traced - 1];
+        Position const coil_target = my_body[traced - 1];  // tail, or the farthest segment we can follow
+
+        {
+            std::vector<std::pair<int, int>> parts;  // (enemy id, visible parts)
+            for (auto const& e : enemies) {
+                auto it = std::find_if(parts.begin(), parts.end(), [&](auto const& p) { return p.first == e.id; });
+                if (it == parts.end()) parts.push_back({e.id, 1});
+                else it->second++;
+            }
+            for (auto const& p : parts) g_enemy_max_len = std::max(g_enemy_max_len, p.second);
         }
 
         // -------------------------------------------------------------------
@@ -805,6 +958,34 @@ int main() {
         bool const feeding = round >= FEED_ROUND && round <= LAST_FEED_ROUND && !am_champion && !g_macro.isolated_map_confirmed &&
             g_champ.len >= my_len + 2 && g_champ.len >= 6 &&
             torus_dist(head_pos.x, head_pos.y, g_champ.pos.x, g_champ.pos.y, map_w, map_h) + g_champ.hops <= 499 - round - 4;
+        // King & Hive: from P.king_from_round the crown goes to the longest
+        // dragon the beacon knows of, unless a visibly longer ally is in view.
+        // Workers see the King's head and keep clear of it (6).
+        Position king_near(-1, -1);
+        Direction king_near_dir = Direction::NORTH;
+        int king_near_len = 0, king_near_id = -1;
+        for (auto const& a : allies) {
+            if (!a.is_head) continue;
+            int parts = 0;
+            for (auto const& b : allies) parts += (b.id == a.id);
+            if (parts > king_near_len || (parts == king_near_len && a.id < king_near_id)) {
+                king_near_len = parts;
+                king_near_id = a.id;
+                king_near = a.pos;
+                king_near_dir = a.dir;
+            }
+        }
+        // Not before the profile is settled: the general one would stand in for a map that turns the King off.
+        bool const king_active = P.king && round >= P.king_from_round && g_strat.settled() && !g_macro.isolated_map_confirmed;
+        bool const longer_ally_seen = king_near_len > my_len || (king_near_len == my_len && king_near_id < my_id);
+        bool const am_king = king_active && my_len >= P.king_min_len && !longer_ally_seen &&
+            (!champ_known || my_len > g_champ.len || (my_len == g_champ.len && (my_id & 0x3F) <= g_champ.id));
+        if (am_king || !king_active || king_near_len < P.king_min_len || king_near_len <= my_len) king_near = Position(-1, -1);
+        // Ouroboros: late on and clearly ahead, the King stops hunting and
+        // coils on its own tail to run the clock.
+        bool const ouroboros = am_king && round >= P.ouroboros_from_round && g_enemy_max_len > 0 &&
+            my_len >= g_enemy_max_len + P.ouroboros_margin && my_len >= P.ouroboros_min_len;
+
         Position champ_head(-1, -1);
         if (feeding) {
             // The champion's head is the visible allied head nearest its last report.
@@ -863,6 +1044,36 @@ int main() {
         }
 
         // -------------------------------------------------------------------
+        // 3b. Squeeze (squeeze.hpp): close an enemy head's last exit with our
+        // body (kelp-hugging heads, pocket mouths). Ahead of the routine
+        // split: the chance lasts one turn, the split can wait.
+        // -------------------------------------------------------------------
+        if (P.squeeze && !feeding && merge_head.x == -1 && !enemies.empty() &&
+            !(g_strat.may_be_map("prisoners_dilemma") && g_first_len >= 8)) {
+            squeeze::Config cfg;
+            cfg.may_trade = g_strat.may_trade(ct) && !am_king;
+            cfg.trade_max_len = P.squeeze_trade_max_len;
+            // A sprint costs a segment, and the game is scored on the longest
+            // dragon: the champion and the King squeeze only with free steps
+            // (big_empty: a len-23 champion sprinted to kill a len-2 at r472
+            // and lost 0-8 on length).
+            cfg.allow_sprint = !am_king && !am_champion;
+            squeeze::Plan const sq = squeeze::plan(ct, SqueezeWorld{ct}, my_body.data(), traced, cfg);
+            if (!sq.moves.empty()) {
+#ifdef SQUEEZE_DEBUG
+                std::cerr << "SQUEEZE r" << round << " id" << my_id << " len" << my_len << " -> e" << sq.target_id
+                          << "@" << sq.target.x << "," << sq.target.y << " steps" << sq.moves.size()
+                          << (sq.kill ? " kill" : " split") << (sq.trade_risk ? " ram" : "") << " v" << sq.value << "\n";
+#endif
+                if (sq.moves.size() == 1) ct.make_move(sq.moves[0]);
+                else ct.make_moves(sq.moves);
+                g_just_exited_portal_id = -1;
+                unswbc::end_turn();
+                continue;
+            }
+        }
+
+        // -------------------------------------------------------------------
         // 4. Macro-Adaptive Tiered Population Splitting
         // -------------------------------------------------------------------
         int required_split_len = P.split_len_small;
@@ -885,7 +1096,7 @@ int main() {
             crowded = (2 * heads_near + parts_near_tail >= 6);
         }
 
-        bool const allow_split = (!is_isolated_king && !crowded && !(am_champion && round >= FEED_ROUND) && !feeding &&my_units < P.max_units && round <= P.split_until_round);
+        bool const allow_split = (!is_isolated_king && !crowded && !(am_champion && round >= FEED_ROUND) && !am_king && !feeding && my_units < P.max_units && round <= P.split_until_round);
 
         // Anchor (Prisoners Dilemma): the opp keeps its long starting dragon
         // whole (longest 13 all game) and only sheds 2s once it tops 14
@@ -896,7 +1107,8 @@ int main() {
         bool const anchor = g_strat.may_be_map("prisoners_dilemma") && g_first_len >= 8;
         if (anchor) required_split_len = std::max(required_split_len, g_first_len + 3);
 
-        if (allow_split && my_len >= required_split_len && ct.can_split(2)) {
+        if (allow_split && my_len >= required_split_len && ct.can_split(2) &&
+            split_child_has_exit(ct, my_body.data(), traced, my_len)) {
             ct.do_split(2);
             uint64_t p_msg = encode_sonar_64(MSG_PEARL_CLAIM, my_id, head_pos.x, head_pos.y, my_len - 2);
             ct.send_sonar(Direction::NORTH, p_msg);
@@ -1075,14 +1287,14 @@ int main() {
                 for (auto const& p : elen) if (p.first == id) return p.second >= 5 ? p.second : 0;
                 return 0;
             };
+            // Steps follow portals (graph_step): a head just past a portal
+            // exit is one step away however far it looks (teleport ambush).
             std::vector<Direction> strike;
             int strike_gain = 1;
             for (Direction d1 : Direction::get_direction_list()) {
                 if (d1 == current_facing.get_opposite()) continue;
-                if (cur_head_tile && !cur_head_tile->get_edge(d1).is_passable()) continue;
-                if (cur_head_tile && cur_head_tile->get_edge(d1).is_portal()) continue;
-                if (g_macro.is_kelp(head_pos, d1)) continue;
-                Position step1 = head_pos.add_dir(d1);
+                Position step1;
+                if (!graph_step(ct, head_pos, d1, step1)) continue;
                 Tile const* t1 = ct.get_tile(step1);
                 if (!t1) continue;
                 if (DragonPart const* occ = t1->get_dragon()) {
@@ -1095,9 +1307,9 @@ int main() {
                 if (my_len < 3) continue;  // the extra step costs a segment
                 for (Direction d2 : Direction::get_direction_list()) {
                     if (d2 == d1.get_opposite()) continue;
-                    if (!t1->get_edge(d2).is_passable() || t1->get_edge(d2).is_portal()) continue;
-                    if (g_macro.is_kelp(step1, d2)) continue;
-                    Tile const* t2 = ct.get_tile(step1.add_dir(d2));
+                    Position step2;
+                    if (!graph_step(ct, step1, d2, step2)) continue;
+                    Tile const* t2 = ct.get_tile(step2);
                     DragonPart const* occ = t2 ? t2->get_dragon() : nullptr;
                     if (!occ || occ->get_team() == ct.get_team() || !occ->is_head()) continue;
                     int gain = vis_len(occ->get_id()) - my_len;
@@ -1161,6 +1373,7 @@ int main() {
                     if (val <= snatch_val) continue;
                     SpaceEvaluation const sp = evaluate_space_safety(ct, step2, d2, my_len, my_id, my_tail_pos, map_w, map_h);
                     if (sp.is_cul_de_sac || sp.corridor_has_teammate) continue;
+                    if (cuts_off_ally(ct, step2, step1)) continue;
                     if (!sp.has_portal && !sp.can_reach_tail && sp.total_space < my_len + 6) continue;
                     snatch_val = val;
                     snatch = {d1, d2};
@@ -1242,6 +1455,14 @@ int main() {
         bool enemy_head_seen = false;
         for (auto const& e : enemies) enemy_head_seen |= e.is_head;
 
+        // Ouroboros coil: distance to our tail on the move graph, so the coil
+        // may run through a portal pair (a portal loop of C tiles holds a body
+        // of up to C - 1: the tail must clear before the head arrives).
+        if (ouroboros) graph_distances(ct, coil_target, 40, map_w, map_h);
+
+        // The King's flood must see past its own length + margin to call water open.
+        int const space_cap = am_king ? std::max(60, my_len + P.king_space_margin + 1) : 60;
+
         for (size_t i = 0; i < 4; ++i) {
             Direction dir = dir_list[i];
             moves[i].dir = dir;
@@ -1279,10 +1500,16 @@ int main() {
                     continue;
                 }
 
+                if (portal_exit_blocked(ct, head_pos, dir)) {
+                    moves[i].is_hard_invalid = true;
+                    continue;
+                }
                 moves[i].enters_portal = true;
             }
 
+            // Where the head really ends up (a portal's exit on a known map).
             Position nxt = head_pos.add_dir(dir);
+            bool const portal_landing_known = moves[i].enters_portal && graph_step(ct, head_pos, dir, nxt);
 
             if (!moves[i].enters_portal) {
                 bool hits_self = false;
@@ -1313,7 +1540,7 @@ int main() {
                     }
                 }
 
-                SpaceEvaluation safety = evaluate_space_safety(ct, nxt, dir, my_len, my_id, my_tail_pos, map_w, map_h);
+                SpaceEvaluation safety = evaluate_space_safety(ct, nxt, dir, my_len, my_id, my_tail_pos, map_w, map_h, space_cap);
                 if (safety.corridor_has_teammate) {
                     moves[i].is_hard_invalid = true;
                     continue;
@@ -1346,7 +1573,9 @@ int main() {
                 }
                 // Harpoon: a long dragon may walk into a one-wide dead end
                 // rich enough to pay for leaving a 2-long head behind (5d).
-                if (safety.is_cul_de_sac && !pit_harvest && chamber::harpoon_entry_ok(ct, chamber_world, head_pos, nxt)) {
+                if (am_king) pit_harvest = false;
+                if (safety.is_cul_de_sac && !pit_harvest && !am_king &&
+                    chamber::harpoon_entry_ok(ct, chamber_world, head_pos, nxt, P.harpoon_min_pearls)) {
                     pit_harvest = true;
                 }
                 if (safety.is_cul_de_sac && !pit_harvest && !outlives_game) {
@@ -1367,6 +1596,23 @@ int main() {
                         continue;
                     }
                 }
+
+                // The King grazes open water only: no pit, pocket or region
+                // smaller than its length + margin (portals lead out).
+                if (am_king && !safety.has_portal && !outlives_game &&
+                    (safety.is_cul_de_sac || safety.total_space < my_len + P.king_space_margin)) {
+                    moves[i].is_hard_invalid = true;
+                    continue;
+                }
+                // Tail connectivity: a dragon that can still reach its own tail
+                // can loop forever. Long ones (the King always) never step where
+                // the tail is cut off, unless the region is open water anyway.
+                bool const tail_ok = safety.can_reach_tail || safety.has_portal || safety.total_space >= space_cap;
+                if ((am_king || my_len >= P.tail_rule_min_len) && my_tail_pos.x != -1 && !tail_ok && !pit_harvest && !outlives_game) {
+                    moves[i].is_hard_invalid = true;
+                    continue;
+                }
+                moves[i].tail_ok = tail_ok;
 
                 // Adaptive Volume & Tail-Reachability Loop Theory
                 int final_projected_len = my_len + safety.pearls_inside;
@@ -1417,6 +1663,17 @@ int main() {
             } else {
                 moves[i].flood_space = 45;
                 moves[i].open_exits = 2;
+                // Pearls count from the far side of the portal.
+                if (portal_landing_known) {
+                    const auto& target_pearls = my_voronoi_pearls.empty() ? visible_pearls : my_voronoi_pearls;
+                    Tile const* lt = ct.get_tile(nxt);
+                    if (lt && lt->has_pearl()) {
+                        moves[i].on_pearl = true;
+                        moves[i].dist_to_pearl = 0;
+                    } else if (!target_pearls.empty()) {
+                        moves[i].dist_to_pearl = find_corridor_dist(ct, nxt, target_pearls, map_w, map_h);
+                    }
+                }
                 safe_forward_move_count++;
             }
 
@@ -1539,6 +1796,35 @@ int main() {
             // 7. Map-specific planner and head-contact avoidance (0 on the general profile)
             score += g_strat.move_bonus(ct, dir);
 
+            // 7b. Worker repulsion: yield to the King, never box it in. No
+            // step within 2 of its head or of the two tiles ahead of it.
+            if (king_near.x != -1 && !feeding && merge_head.x == -1) {
+                Position ahead = king_near;
+                int d = torus_dist(nxt.x, nxt.y, king_near.x, king_near.y, map_w, map_h);
+                for (int k = 0; k < 2; ++k) {
+                    ahead = ahead.add_dir(king_near_dir);
+                    d = std::min(d, torus_dist(nxt.x, nxt.y, ahead.x, ahead.y, map_w, map_h));
+                }
+                if (d <= 2) score -= P.king_repel;
+            }
+
+            // 7c. Portal guillotine: camp the exit of a portal a visibly longer
+            // enemy head stands at (and faces into), ready to come through.
+            if (!am_king && !moves[i].enters_portal && my_len <= P.guillotine_max_len && g_strat.may_trade(ct)) {
+                for (auto const& e : enemies) {
+                    if (!e.is_head) continue;
+                    int parts = 0;
+                    for (auto const& b : enemies) parts += (b.id == e.id);
+                    if (parts < my_len + P.guillotine_min_gain) continue;
+                    Tile const* et = ct.get_tile(e.pos);
+                    for (Direction d : Direction::get_direction_list()) {
+                        if (!et || !et->get_edge(d).is_portal() || d == e.dir.get_opposite()) continue;
+                        Position out;
+                        if (graph_step(ct, e.pos, d, out) && out == nxt) score += P.guillotine_bonus;
+                    }
+                }
+            }
+
             // Anti-Looping Engine
             if (!moves[i].enters_portal) {
                 for (size_t h = 0; h < g_trail.size(); ++h) {
@@ -1561,6 +1847,31 @@ int main() {
                 }
             }
 
+            // Ouroboros: no hunting, just stay coiled on our own tail and out
+            // of every enemy head's reach (trail revisits are the point here).
+            if (ouroboros) {
+                // Through a portal the tail is measured on the move graph (that is
+                // what makes a portal loop visible); otherwise as before.
+                int const coil = moves[i].enters_portal ? g_graph_dist[to_idx(nxt.x, nxt.y, map_w)]
+                                                        : torus_dist(nxt.x, nxt.y, coil_target.x, coil_target.y, map_w, map_h);
+                // A portal is fine only onto an exit we can see is clear.
+                bool const blind_portal = moves[i].enters_portal && (!portal_landing_known || !ct.get_tile(nxt));
+                bool const coiled = moves[i].tail_ok || (moves[i].enters_portal && !blind_portal && coil < INF_DIST);
+                score = moves[i].flood_space * 10.0 + (coiled ? 40000.0 : 0.0);
+                score -= 2500.0 * std::min(coil, 40);
+                if (moves[i].on_pearl) score += 5000.0;
+                if (blind_portal) score -= 50000.0;
+                for (auto const& e : enemies) {
+                    if (!e.is_head) continue;
+                    int const d = graph_adjacent(ct, nxt, e.pos) ? 1 : torus_dist(nxt.x, nxt.y, e.pos.x, e.pos.y, map_w, map_h);
+                    if (d <= 1) score -= 80000.0;
+                    else if (d == 2) score -= 30000.0;
+                }
+            }
+
+            // Teamwork: leave an allied head a way out.
+            if (P.ally_cut_penalty > 0 && cuts_off_ally(ct, nxt)) score -= P.ally_cut_penalty;
+
             moves[i].score = score;
         }
 
@@ -1570,7 +1881,9 @@ int main() {
         bool assassin_incoming = false;
         if (my_len >= 4 && !enemies.empty()) {
             for (const auto& e : enemies) {
-                if (e.is_head && torus_dist(head_pos.x, head_pos.y, e.pos.x, e.pos.y, map_w, map_h) <= 1) {
+                // Adjacent through a portal counts: it rams us just the same.
+                if (e.is_head && (torus_dist(head_pos.x, head_pos.y, e.pos.x, e.pos.y, map_w, map_h) <= 1 ||
+                                  graph_adjacent(ct, head_pos, e.pos))) {
                     assassin_incoming = true;
                     break;
                 }
@@ -1580,8 +1893,9 @@ int main() {
         // The anchor does not shed its body to escape a "no safe move" verdict
         // while a free step exists (its spawn lane is a loop its own tail
         // vacates; the failsafe below takes the step with the most space).
+        // Nor does the King: it splits only when death is certain.
         bool anchor_free_step = false;
-        if (anchor && safe_forward_move_count == 0 && !assassin_incoming) {
+        if ((anchor || am_king) && safe_forward_move_count == 0 && !assassin_incoming) {
             for (Direction d : dir_list) {
                 if (d == current_facing.get_opposite()) continue;
                 if (cur_head_tile && !cur_head_tile->get_edge(d).is_passable()) continue;
@@ -1617,12 +1931,12 @@ int main() {
                     if (!t || t->get_dragon()) continue;
                     bool reach = false;
                     for (const auto& e : enemies) {
-                        if (e.is_head && torus_dist(p.x, p.y, e.pos.x, e.pos.y, map_w, map_h) <= 1) reach = true;
+                        if (e.is_head && (torus_dist(p.x, p.y, e.pos.x, e.pos.y, map_w, map_h) <= 1 || graph_adjacent(ct, p, e.pos))) reach = true;
                     }
                     if (!reach) { threat = false; break; }
                 }
             }
-            if (threat && tail_safe) {
+            if (threat && tail_safe && split_child_has_exit(ct, my_body.data(), traced, my_len)) {
                 ct.do_split(my_len - 2);
                 unswbc::end_turn();
                 continue;
@@ -1633,14 +1947,14 @@ int main() {
         // 2 segments for good (server: Trophy 16@r493 -> 14, Trauma 13 -> 11).
         // In the last rounds the champion instead steps to a safe tile out of
         // every enemy head's reach, and sheds only when no such step exists.
-        if (am_champion && assassin_incoming && 499 - round <= 25 && safe_forward_move_count > 0) {
+        if (((am_champion && 499 - round <= 25) || am_king) && assassin_incoming && safe_forward_move_count > 0) {
             int esc = -1;
             for (int i = 0; i < 4; ++i) {
                 if (moves[i].is_hard_invalid || moves[i].enters_portal) continue;
                 Position const p = head_pos.add_dir(moves[i].dir);
                 bool reach = false;
                 for (const auto& e : enemies) {
-                    if (e.is_head && torus_dist(p.x, p.y, e.pos.x, e.pos.y, map_w, map_h) <= 1) reach = true;
+                    if (e.is_head && (torus_dist(p.x, p.y, e.pos.x, e.pos.y, map_w, map_h) <= 1 || graph_adjacent(ct, p, e.pos))) reach = true;
                 }
                 if (reach) continue;
                 if (esc < 0 || moves[i].flood_space > moves[esc].flood_space) esc = i;
@@ -1667,8 +1981,15 @@ int main() {
             }
         }
 
-        if (my_len >= 4 && ct.can_split(my_len - 2) && !anchor_free_step && !body_keep && (safe_forward_move_count == 0 || (assassin_incoming && P.evasion_split))) {
-            ct.do_split(my_len - 2);
+        // Ejection seat: the King's child takes king_eject_child_frac of it
+        // (the head half is the one in danger, so the default keeps length-2).
+        int const shed = am_king ? std::clamp(static_cast<int>(std::lround(my_len * P.king_eject_child_frac)), 2, std::max(2, my_len - 2))
+                                 : my_len - 2;
+        // A child with no step off our tail dies on its first move and takes
+        // the body with it: then the failsafe move below is the better bet.
+        bool const child_ok = split_child_has_exit(ct, my_body.data(), traced, my_len);
+        if (my_len >= 4 && ct.can_split(shed) && child_ok && !anchor_free_step && !body_keep && (safe_forward_move_count == 0 || (assassin_incoming && P.evasion_split))) {
+            ct.do_split(shed);
             uint64_t p_msg = encode_sonar_64(MSG_PEARL_CLAIM, my_id, head_pos.x, head_pos.y, 2);
             ct.send_sonar(Direction::NORTH, p_msg);
             ct.send_sonar(Direction::EAST,  p_msg);
@@ -1688,7 +2009,7 @@ int main() {
         }
 
         if (!best) {
-            int max_salvation_space = -1;
+            int max_salvation_space = -1000000;
             for (size_t i = 0; i < 4; ++i) {
                 Direction d = dir_list[i];
                 if (d == current_facing.get_opposite()) continue;
@@ -1696,6 +2017,7 @@ int main() {
                 if (g_macro.is_kelp(head_pos, d)) continue;
 
                 if (cur_head_tile && cur_head_tile->get_edge(d).is_portal()) {
+                    if (portal_exit_blocked(ct, head_pos, d)) continue;
                     best = &moves[i];
                     break;
                 }
@@ -1710,7 +2032,9 @@ int main() {
                 Tile const* t = ct.get_tile(p);
                 if (t && t->get_dragon()) continue;
 
-                int const room = keep_map ? std::max(moves[i].flood_space, moves[i].soft_space) : moves[i].flood_space;
+                int room = keep_map ? std::max(moves[i].flood_space, moves[i].soft_space) : moves[i].flood_space;
+                // Any room at all beats boxing in an ally (it dies for sure).
+                if (P.ally_cut_penalty > 0 && cuts_off_ally(ct, p)) room -= 100000;
                 if (room > max_salvation_space) {
                     max_salvation_space = room;
                     best = &moves[i];
@@ -1773,8 +2097,11 @@ int main() {
 
         uint64_t payload = encode_sonar_64(msg_type, my_id, tx, ty, my_len);
         // Endgame: announce ourselves as champion, or relay the champion we heard.
-        if (round >= CHAMP_ELECT_ROUND && !g_macro.isolated_map_confirmed) {
-            if (am_champion) {
+        // Before the endgame the crown beacon takes every other round, so pearl
+        // and enemy reports still get through.
+        bool const crown_beacon = round >= CHAMP_ELECT_ROUND || (king_active && round % 2 == 0);
+        if (crown_beacon && !g_macro.isolated_map_confirmed) {
+            if (am_champion || am_king) {
                 payload = encode_sonar_64(MSG_CHAMPION, my_id, head_pos.x, head_pos.y, my_len);
             } else if (champ_known && g_champ.hops < CHAMP_MAX_HOPS) {
                 payload = encode_sonar_64(MSG_CHAMPION, g_champ.id, g_champ.pos.x, g_champ.pos.y, g_champ.len) |

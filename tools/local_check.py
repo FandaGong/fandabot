@@ -49,6 +49,10 @@ def main():
     ap.add_argument("-j", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     a = ap.parse_args()
 
+    import gen_map_db
+    if not gen_map_db.is_current():
+        print("WARNING: my_bot/map_db.hpp is out of date with maps/ (run python3 tools/gen_map_db.py);"
+              " maps missing from it are never identified and their profiles never apply", file=sys.stderr)
     maps = sorted(glob.glob(os.path.join(ROOT, "maps", "*.map")))
     if a.maps:
         want = {m.strip().lower() for m in a.maps.split(",")}
