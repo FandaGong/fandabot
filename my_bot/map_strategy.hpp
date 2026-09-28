@@ -110,6 +110,21 @@ struct Profile {
     int guillotine_max_len = 3;
     int guillotine_min_gain = 2;
 
+    // Hunting: score scale for a short (<= 3) dragon closing on an enemy
+    // head worth trading (see hunt_target in main.cpp).
+    double hunt_pull = 1.0;
+    // Pearl pull multiplier while an enemy head is within 4 of us: take the
+    // pearls it is also after first.
+    double contested_pearl_boost = 1.6;
+    // Kamikaze sprint (a 2-3 long dragon sprints 2 steps onto a longer
+    // enemy head). It read enemy lengths that were always 0, so it never
+    // fired; once they were real it bled the team out (eliminated on Trophy
+    // and Devil where the bot without it won). Off.
+    bool kamikaze_sprint = false;
+    // Denial sprints: most steps in a sprint through pearls (2 = the old
+    // snatch only).
+    int denial_sprint_max = 3;
+
     // King & Hive. The longest dragon the beacon knows of (the King) never
     // splits except to survive, grazes only open water and, late on and well
     // ahead, coils on its own tail to run the clock; every other dragon is a
@@ -368,6 +383,45 @@ public:
 
     bool may_trade(Controller const& ct) const {
         return active()->kamikaze && ct.get_unit_count() >= active()->kamikaze_min_units;
+    }
+
+    // Pearls a len-long dragon also eats on the way back out of the dead end
+    // entered by moving d from head (0 if it is not one): the harpoon leaves
+    // its head at the end and the body reverses out from where the tail was,
+    // over tiles our body left free a while. Tile q (1-based) is covered from
+    // round q to q + len - 1 and the reversing head reaches it at round
+    // 2 * depth - len + 1 - q, so it had that long, less the cover, to respawn.
+    // Fast spawners make a tunnel worth far more than what lies in it now
+    // (Portals: two 9-deep tunnels spawn ~2 pearls a round each).
+    double pit_return_pearls(Position head, Direction d, int len) const {
+        if (!map_known()) return 0;
+        int tiles[40];
+        int depth = 0;
+        int prev = map_.idx(head.x, head.y);
+        int cur = map_.next[prev * 4 + detail::dir_index(d)];
+        while (cur >= 0 && depth < 40) {
+            if (blocked_[cur]) return 0;
+            tiles[depth++] = cur;
+            int exits = 0, nxt = -1;
+            for (int k = 0; k < 4; ++k) {
+                int const n = map_.next[cur * 4 + k];
+                if (n < 0 || n == prev || blocked_[n]) continue;
+                ++exits;
+                nxt = n;
+            }
+            if (exits == 0) break;
+            if (exits > 1) return 0;
+            prev = cur;
+            cur = nxt;
+        }
+        if (cur < 0 || depth == 40) return 0;
+        double pearls = 0;
+        for (int q = 1; q <= depth; ++q) {
+            int const free_rounds = (2 * depth - len + 1 - q) - (q + len);
+            if (free_rounds <= 0) continue;
+            pearls += 0.8 * std::min(1.0, double(free_rounds) * spawn_rate(tiles[q - 1]));
+        }
+        return pearls;
     }
 
     // Walks the forced corridor entered by moving d from head. Returns the

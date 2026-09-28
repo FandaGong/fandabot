@@ -16,6 +16,13 @@
 //   bool portal(Position, Direction) portal on that edge
 //   bool known(Position)             the tile's edges are known
 //   bool pearl(Position)             a pearl lies there
+//   bool portal_exit(Position, Direction, Position&)
+//                                    where a step through a portal lands
+//                                    (false: the exit is not known)
+//
+// Portals link the tiles on either side: on an identified map a pocket may
+// run through one (Portals: every room and half its tunnels do), and the
+// fills and walks below follow it. An unknown exit still counts as open.
 
 #include "helper.hpp"
 
@@ -33,6 +40,16 @@ using unswbc::Tile;
 constexpr int CHAMBER_MAX = 16;
 constexpr int OPEN = CHAMBER_MAX + 1;
 
+// A step from p in direction d: -1 kelp, 0 a portal whose exit is not
+// known, 1 onto `out`.
+template <class World>
+int step(World const& world, Position p, Direction d, Position& out) {
+    if (world.wall(p, d)) return -1;
+    if (world.portal(p, d)) return world.portal_exit(p, d, out) ? 1 : 0;
+    out = p.add_dir(d);
+    return 1;
+}
+
 struct Chamber {
     int n = 0;
     Position tiles[CHAMBER_MAX];
@@ -40,6 +57,7 @@ struct Chamber {
     int edges = 0;
     int pearls = 0;
     bool visible = true;  // every tile is in this turn's vision
+    bool through_portal = false;  // some link inside it is a portal
 
     int find(Position p) const {
         for (int i = 0; i < n; ++i)
@@ -81,9 +99,11 @@ int analyze_chamber(Controller const& ct, World const& world, Position start, Po
         if (world.pearl(p)) c.pearls++;
         if (!ct.get_tile(p)) c.visible = false;
         for (Direction d : Direction::get_direction_list()) {
-            if (world.wall(p, d)) continue;
-            if (world.portal(p, d)) return OPEN;
-            Position const np = p.add_dir(d);
+            Position np;
+            int const st = step(world, p, d, np);
+            if (st < 0) continue;
+            if (st == 0) return OPEN;
+            if (world.portal(p, d)) c.through_portal = true;
             if (np == bottleneck) continue;
             if (!world.known(np)) return OPEN;
             c.degree[q]++;
@@ -114,8 +134,8 @@ int exit_distance(Chamber const& c, World const& world, Position from, Position 
     while (qh < qt && goal < 0) {
         int const u = queue[qh++];
         for (Direction d : Direction::get_direction_list()) {
-            if (world.wall(c.tiles[u], d)) continue;
-            Position const np = c.tiles[u].add_dir(d);
+            Position np;
+            if (step(world, c.tiles[u], d, np) != 1) continue;
             if (np == bottleneck) { goal = u; break; }
             int const v = c.find(np);
             if (v < 0 || dist[v] >= 0) continue;
@@ -131,8 +151,10 @@ int exit_distance(Chamber const& c, World const& world, Position from, Position 
 }
 
 // The dragon's segments head first, as far as they can be followed (vision,
-// portals). A body segment faces the segment in front of it.
-inline int trace_body(Controller const& ct, Position* out, int max_n) {
+// portals). A body segment faces the segment in front of it: across a portal
+// that is the tile its facing step lands on.
+template <class World>
+int trace_body(Controller const& ct, World const& world, Position* out, int max_n) {
     int const id = ct.get_id();
     int n = 0;
     out[n++] = ct.get_position();
@@ -144,10 +166,23 @@ inline int trace_body(Controller const& ct, Position* out, int max_n) {
             Tile const* t = ct.get_tile(p);
             DragonPart const* part = t ? t->get_dragon() : nullptr;
             if (!part || part->get_id() != id || part->is_head()) continue;
-            if (!(p.add_dir(part->get_dir()) == cur)) continue;
+            if (!(p.add_dir(part->get_dir()) == cur) || world.portal(p, part->get_dir())) continue;
             out[n++] = p;
             found = true;
             break;
+        }
+        // The segment behind a portal: any of ours in sight whose facing
+        // step goes through a portal onto `cur`.
+        for (std::size_t k = 0; !found && k < ct.get_tiles().size(); ++k) {
+            Tile const& t = ct.get_tiles()[k];
+            DragonPart const* part = t.get_dragon();
+            if (!part || part->get_id() != id || part->is_head()) continue;
+            Position const p = t.get_position();
+            Position land;
+            if (!world.portal(p, part->get_dir()) || !world.portal_exit(p, part->get_dir(), land) || !(land == cur)) continue;
+            if (std::find(out, out + n, p) != out + n) continue;
+            out[n++] = p;
+            found = true;
         }
         if (!found) break;
     }
@@ -161,7 +196,8 @@ struct Decision {
 };
 
 // Free chamber tiles reachable from `from` over free tiles, `from` excluded.
-inline int free_room(Controller const& ct, Chamber const& c, Position from) {
+template <class World>
+int free_room(Controller const& ct, World const& world, Chamber const& c, Position from) {
     int const s = c.find(from);
     if (s < 0) return 0;
     bool seen[CHAMBER_MAX] = {};
@@ -171,7 +207,9 @@ inline int free_room(Controller const& ct, Chamber const& c, Position from) {
     while (qh < qt) {
         Position const p = c.tiles[queue[qh++]];
         for (Direction d : Direction::get_direction_list()) {
-            int const v = c.find(p.add_dir(d));
+            Position np;
+            if (step(world, p, d, np) != 1) continue;
+            int const v = c.find(np);
             if (v < 0 || seen[v] || !is_free(ct, c.tiles[v])) continue;
             seen[v] = true;
             queue[qt++] = v;
@@ -192,10 +230,10 @@ Decision airlock(Controller const& ct, World const& world, Chamber const& c, Pos
 
     int best_room = -1;
     for (Direction d : Direction::get_direction_list()) {
-        if (world.wall(head, d)) continue;
-        Position const np = head.add_dir(d);
+        Position np;
+        if (step(world, head, d, np) != 1) continue;
         if (!c.contains(np) || !is_free(ct, np)) continue;
-        int const room = free_room(ct, c, np) * 2 + (world.pearl(np) ? 1 : 0);
+        int const room = free_room(ct, world, c, np) * 2 + (world.pearl(np) ? 1 : 0);
         if (room > best_room) { best_room = room; r.dir = d; }
     }
     if (best_room < 0) return r;  // no free step: the general evasion split handles it
@@ -239,9 +277,10 @@ template <class World>
 bool tail_can_leave(Controller const& ct, World const& world, Position const* body, int n, int min_pit_pearls) {
     Position const tail = body[n - 1];
     for (Direction d : Direction::get_direction_list()) {
-        if (world.wall(tail, d)) continue;
-        if (world.portal(tail, d)) return true;
-        Position const x = tail.add_dir(d);
+        Position x;
+        int const st = step(world, tail, d, x);
+        if (st < 0) continue;
+        if (st == 0) return true;  // an unknown portal exit: may be open
         if (std::find(body, body + n, x) != body + n) continue;
         Tile const* t = ct.get_tile(x);
         DragonPart const* part = t ? t->get_dragon() : nullptr;
@@ -262,13 +301,15 @@ Decision harpoon(Controller const& ct, World const& world, Chamber const& c, Pos
     Position const head = c.tiles[0];
     Position const neck = body[1];
     bool blocked = true;
+    Position ahead = head;
     for (Direction d : Direction::get_direction_list()) {
-        if (world.wall(head, d)) continue;
-        Position const np = head.add_dir(d);
+        Position np;
+        if (step(world, head, d, np) != 1) continue;
         if (np == neck || !c.contains(np)) continue;
         Tile const* t = ct.get_tile(np);
         blocked = t && t->get_dragon();
         r.dir = d;
+        ahead = np;
     }
     // Step on towards the pearls; once they are eaten (or the tube is
     // blocked) the head stays behind and the body reverses out.
@@ -281,7 +322,7 @@ Decision harpoon(Controller const& ct, World const& world, Chamber const& c, Pos
     if (c.pearls > 0 && !blocked && nb == len && len >= 4 && ct.can_split(len - 2) &&
         tail_can_leave(ct, world, body, len, min_pit_pearls)) {
         Position next[CHAMBER_MAX + 3];
-        Position const np = head.add_dir(r.dir);
+        Position const np = ahead;
         bool const eats = world.pearl(np);
         int const n = eats ? len + 1 : len;  // eating keeps the tail where it is
         next[0] = np;
@@ -309,7 +350,7 @@ Decision plan(Controller const& ct, World const& world, int airlock_size = 1, in
     if (len < 4) return none;
 
     Position body[CHAMBER_MAX + 2];
-    int const nb = trace_body(ct, body, CHAMBER_MAX + 2);
+    int const nb = trace_body(ct, world, body, CHAMBER_MAX + 2);
 
     // A bottleneck is a body segment that cuts the head's region off from the
     // rest of the body. Walking back from the head, the neck gives the tube

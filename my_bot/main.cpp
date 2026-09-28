@@ -442,6 +442,11 @@ struct SpaceEvaluation {
     int pit_depth = 0;  // tiles from start to the dead end (cul-de-sac only)
 };
 
+// A step for the dead-end walks below: -1 kelp, 0 a portal whose exit is not
+// known (open, as far as we can tell), 1 onto `out` (through a portal to its
+// real exit on an identified map).
+int pocket_step(Controller const& ct, Position p, Direction d, Position& out);
+
 SpaceEvaluation evaluate_space_safety(Controller const& ct, Position start, Direction move_dir, 
                                      int /*my_len*/, int my_id, Position my_tail, int w, int h, int space_cap = 60) {
     SpaceEvaluation result;
@@ -450,13 +455,17 @@ SpaceEvaluation evaluate_space_safety(Controller const& ct, Position start, Dire
     Direction cur_dir = move_dir;
     int depth = 0;
 
+    Position prev(-1, -1);
     while (depth < 30) {
         Tile const* cur_t = ct.get_tile(curr);
         if (cur_t) {
+            // A portal whose exit we cannot place is a way out; one we can
+            // (identified map) is just another link of the corridor.
             for (Direction d : Direction::get_direction_list()) {
                 if (cur_t->get_edge(d).is_portal()) {
                     int pid = cur_t->get_edge(d).get_portal_id();
-                    if (!g_macro.bad_portals[pid & 0xFF]) {
+                    Position land;
+                    if (!g_macro.bad_portals[pid & 0xFF] && pocket_step(ct, curr, d, land) == 0) {
                         result.has_portal = true;
                         break;
                     }
@@ -477,17 +486,21 @@ SpaceEvaluation evaluate_space_safety(Controller const& ct, Position start, Dire
 
         int forward_exits = 0;
         Direction next_dir = cur_dir;
+        Position next_pos = curr;
 
-        for (Direction d : {cur_dir, cur_dir.get_left(), cur_dir.get_right()}) {
-            if (!g_macro.is_kelp(curr, d)) {
-                if (cur_t && !cur_t->get_edge(d).is_passable()) continue;
-
-                Position p = curr.add_dir(d);
-                Tile const* t = ct.get_tile(p);
-                if (!t || !t->get_dragon()) {
-                    forward_exits++;
-                    next_dir = d;
-                }
+        for (Direction d : Direction::get_direction_list()) {
+            // Not back the way we came (the first step came from our head).
+            if (depth == 0 && d == cur_dir.get_opposite()) continue;
+            Position p;
+            int const st = pocket_step(ct, curr, d, p);
+            if (st < 0) continue;
+            if (st == 0) { result.has_portal = true; forward_exits = 2; break; }
+            if (depth > 0 && p == prev) continue;
+            Tile const* t = ct.get_tile(p);
+            if (!t || !t->get_dragon()) {
+                forward_exits++;
+                next_dir = d;
+                next_pos = p;
             }
         }
 
@@ -498,7 +511,8 @@ SpaceEvaluation evaluate_space_safety(Controller const& ct, Position start, Dire
         }
         if (forward_exits > 1) break;
 
-        curr = curr.add_dir(next_dir);
+        prev = curr;
+        curr = next_pos;
         cur_dir = next_dir;
         depth++;
     }
@@ -569,7 +583,7 @@ struct PitScan {
 PitScan scan_pit(Controller const& ct, Position start, Direction move_dir, int my_id) {
     PitScan r;
     Position curr = start;
-    Direction cur_dir = move_dir;
+    Position prev(-1, -1);
     for (int depth = 0; depth < 40; ++depth) {
         Tile const* t = ct.get_tile(curr);
         if (!t) return r;
@@ -577,17 +591,21 @@ PitScan scan_pit(Controller const& ct, Position start, Direction move_dir, int m
         if (dp && dp->get_id() != my_id) r.occupied = true;
         if (t->has_pearl()) r.pearls++;
         int exits = 0;
-        Direction next_dir = cur_dir;
-        for (Direction d : {cur_dir, cur_dir.get_left(), cur_dir.get_right()}) {
-            if (g_macro.is_kelp(curr, d) || !t->get_edge(d).is_passable()) continue;
-            if (t->get_edge(d).is_portal()) return r;
+        Position next_pos = curr;
+        for (Direction d : Direction::get_direction_list()) {
+            if (depth == 0 && d == move_dir.get_opposite()) continue;
+            Position p;
+            int const st = pocket_step(ct, curr, d, p);
+            if (st < 0) continue;
+            if (st == 0) return r;  // a portal with an unknown exit: may be open
+            if (depth > 0 && p == prev) continue;
             exits++;
-            next_dir = d;
+            next_pos = p;
         }
         if (exits == 0) { r.is_pit = true; return r; }
         if (exits > 1) return r;
-        curr = curr.add_dir(next_dir);
-        cur_dir = next_dir;
+        prev = curr;
+        curr = next_pos;
     }
     return r;
 }
@@ -725,6 +743,16 @@ struct ChamberWorld {
         if (Tile const* t = ct.get_tile(p)) return t->get_edge(d).is_portal();
         return g_macro.is_portal(p, d) || g_strat.known_portal(p.x, p.y, d);
     }
+    // Where a step through the portal on this edge lands: known only once
+    // the map is identified.
+    bool portal_exit(Position p, Direction d, Position& out) const {
+        if (!g_strat.map_known()) return false;
+        auto const& km = g_strat.known();
+        int const n = km.next[km.idx(p.x, p.y) * 4 + mapstrat::detail::dir_index(d)];
+        if (n < 0) return false;
+        out = Position(n % km.w, n / km.w);
+        return true;
+    }
     bool known(Position p) const {
         return ct.get_tile(p) || g_strat.map_known() || g_macro.last_seen_round[to_idx(p.x, p.y, g_macro.width)] >= 0;
     }
@@ -735,6 +763,17 @@ struct ChamberWorld {
         return std::find(g_known_active_pearls.begin(), g_known_active_pearls.end(), p) != g_known_active_pearls.end();
     }
 };
+
+int pocket_step(Controller const& ct, Position p, Direction d, Position& out) {
+    // Portals stay open here, known exit or not: following them in these
+    // walks made portal corridors dead ends to be refused (Portals, seeds
+    // 2-6: 1/5 vs 4/5). The harpoon and room code follow them instead.
+    ChamberWorld const w{ct};
+    if (w.wall(p, d)) return -1;
+    if (w.portal(p, d)) return 0;
+    out = p.add_dir(d);
+    return 1;
+}
 
 // A split child's head is our tail tile and it moves last this round, while
 // the parent stands still: it needs a step off our body onto a free tile (or
@@ -1200,7 +1239,21 @@ int main() {
         // The tail is the end of the body walked from the head (tile order is
         // row-major, not body order); unknown when the walk leaves our vision.
         std::vector<Position> my_body(std::max(my_len, 1));
-        int const traced = chamber::trace_body(ct, my_body.data(), my_len);
+        int const traced = chamber::trace_body(ct, ChamberWorld{ct}, my_body.data(), my_len);
+        // For room proofs the whole body must be placed: segments out of
+        // sight (behind a portal: vision stops there) come from our own trail
+        // when it agrees with what we traced (the body is the last my_len
+        // head positions; a sprint skips some, and then it will not agree).
+        std::vector<Position> room_body = my_body;
+        int room_traced = traced;
+        if (traced < my_len && static_cast<int>(g_body_trail.size()) >= my_len) {
+            bool agrees = true;
+            for (int k = 0; k < traced && agrees; ++k) agrees = g_body_trail[g_body_trail.size() - 1 - k] == my_body[k];
+            if (agrees) {
+                for (int k = traced; k < my_len; ++k) room_body[k] = g_body_trail[g_body_trail.size() - 1 - k];
+                room_traced = my_len;
+            }
+        }
         if (traced == my_len && my_len > 1) my_tail_pos = my_body[traced - 1];
         Position const coil_target = my_body[traced - 1];  // tail, or the farthest segment we can follow
 
@@ -1212,6 +1265,11 @@ int main() {
                 else it->second++;
             }
             for (auto const& p : parts) g_enemy_max_len = std::max(g_enemy_max_len, p.second);
+            // Each enemy's length as far as we can see it (a lower bound);
+            // it was never filled in, so every test of it read 0.
+            for (auto& e : enemies)
+                for (auto const& p : parts)
+                    if (p.first == e.id) e.length = p.second;
         }
 
         // -------------------------------------------------------------------
@@ -1516,6 +1574,32 @@ int main() {
         Tile const* cur_head_tile = ct.get_tile(head_pos);
 
 
+        // An enemy head worth a short dragon's head-to-head trade (both die,
+        // each dropping ceil(L/2) pearls where it stood):
+        //   * it is longer than us (an up-trade), or
+        //   * we hold the ground: more of our heads than theirs around it, so
+        //     trading one for one keeps the area ours, or
+        //   * an ally of ours is nearer the drops than any other enemy head:
+        //     it eats both and splits again (2 v 1: trade one, the other
+        //     picks up the 2 pearls and divides).
+        auto hunt_target = [&](DragonScan const& e) {
+            if (e.length >= 4 || e.length > my_len) return true;
+            int ours = 1, theirs = 0, ally_reach = 99, enemy_reach = 99;
+            for (auto const& a : allies) {
+                if (!a.is_head) continue;
+                int const d = torus_dist(a.pos.x, a.pos.y, e.pos.x, e.pos.y, map_w, map_h);
+                if (d <= 4) ours++;
+                ally_reach = std::min(ally_reach, d);
+            }
+            for (auto const& o : enemies) {
+                if (!o.is_head) continue;
+                int const d = torus_dist(o.pos.x, o.pos.y, e.pos.x, e.pos.y, map_w, map_h);
+                if (d <= 4) theirs++;
+                if (o.id != e.id) enemy_reach = std::min(enemy_reach, d);
+            }
+            return ours > theirs || (ally_reach <= 3 && ally_reach < enemy_reach);
+        };
+
         // -------------------------------------------------------------------
         // 5. Targeted Kamikaze Assassin (Small Drone vs. Enemy >= 4)
         // -------------------------------------------------------------------
@@ -1541,7 +1625,7 @@ int main() {
                     Position step2 = step1.add_dir(d2);
 
                     for (auto const& e : enemies) {
-                        if (e.is_head && (e.length >= 4 || e.length > my_len)) {
+                        if (P.kamikaze_sprint && e.is_head && (e.length >= 4 || e.length > my_len)) {
                             if (step2 == e.pos) {
                                 turn_moves(ct, {d1, d2});
                                 finish_turn(ct);
@@ -1615,62 +1699,71 @@ int main() {
         }
 
         // -------------------------------------------------------------------
-        // 5c. Contested Pearl Snatch Sprint (copied from top-ladder opp: it
-        // sprints ~7x as often as we do, to take pearls before we can). A
-        // len>=3 dragon sprints 2 steps onto a pearl that an enemy head is
-        // also racing for (enemy within 2 of it). Opp sprints ~20x less than
-        // we did, 86% with an enemy head <=3. Never lands next to an enemy
-        // head or into a pocket.
+        // 5c. Denial Sprint: a sprint of k steps costs k - 1 segments, but
+        // every pearl on its path is eaten on the way, so a path holding
+        // k - 1 pearls is free and one holding more pays. Taken when an
+        // enemy head is racing us for one of those pearls (it could reach it
+        // as soon as our walk would): we eat it now, it gets nothing. Up to
+        // P.denial_sprint_max steps (the old snatch was 2 steps onto a
+        // pearl). Never lands next to an enemy head or into a pocket.
         // -------------------------------------------------------------------
         if (my_len >= 3 && !feeding && !enemies.empty()) {
-            std::vector<Direction> snatch;
-            int snatch_val = 0;
-            for (Direction d1 : Direction::get_direction_list()) {
-                if (d1 == current_facing.get_opposite()) continue;
-                if (cur_head_tile && (!cur_head_tile->get_edge(d1).is_passable() || cur_head_tile->get_edge(d1).is_portal())) continue;
-                if (g_macro.is_kelp(head_pos, d1)) continue;
-                Position const step1 = head_pos.add_dir(d1);
-                Tile const* t1 = ct.get_tile(step1);
-                if (!t1 || t1->get_dragon()) continue;
-                bool hits_self = false;
-                for (Position const& bp : my_body_segments) if (bp == step1) { hits_self = true; break; }
-                if (hits_self) continue;
-                for (Direction d2 : Direction::get_direction_list()) {
-                    if (d2 == d1.get_opposite()) continue;
-                    if (!t1->get_edge(d2).is_passable() || t1->get_edge(d2).is_portal()) continue;
-                    if (g_macro.is_kelp(step1, d2)) continue;
-                    Position const step2 = step1.add_dir(d2);
-                    Tile const* t2 = ct.get_tile(step2);
-                    if (!t2 || t2->get_dragon() || !t2->has_pearl()) continue;
+            std::vector<Position> racers;  // enemy heads right next to us, not far ones
+            for (auto const& e : enemies)
+                if (e.is_head && torus_dist(head_pos.x, head_pos.y, e.pos.x, e.pos.y, map_w, map_h) <= 3) racers.push_back(e.pos);
+            int const max_steps = std::min(P.denial_sprint_max, my_len - 1);  // keep 2 segments after paying
+            std::vector<Direction> best_path, path;
+            std::vector<Position> tiles;
+            int best_val = 0;
+            auto on_body = [&](Position q) {
+                for (Position const& bp : my_body_segments) if (bp == q) return true;
+                return false;
+            };
+            // Depth-first over paths of 2..max_steps steps, no portals, no revisits.
+            auto search = [&](auto&& self, Position at, Direction facing, int pearls, bool contested) -> void {
+                int const k = static_cast<int>(path.size());
+                if (k >= 2 && contested && pearls >= k - 1) {
+                    Position const land = at;
                     bool bad = false;
-                    for (Position const& bp : my_body_segments) if (bp == step2) { bad = true; break; }
-                    if (bad) continue;
-                    int enemy_race = 99;
-                    for (auto const& e : enemies) {
-                        if (!e.is_head) continue;
-                        int const de = torus_dist(step2.x, step2.y, e.pos.x, e.pos.y, map_w, map_h);
-                        if (de <= 1) { bad = true; break; }
-                        // the racer must be right next to us, not a far head
-                        if (torus_dist(head_pos.x, head_pos.y, e.pos.x, e.pos.y, map_w, map_h) > 3) continue;
-                        enemy_race = std::min(enemy_race, de);
+                    for (auto const& e : enemies)
+                        if (e.is_head && torus_dist(land.x, land.y, e.pos.x, e.pos.y, map_w, map_h) <= 1) bad = true;
+                    int const val = 10 * (pearls - (k - 1)) + pearls * 3 - k;
+                    if (!bad && val > best_val) {
+                        SpaceEvaluation const sp = evaluate_space_safety(ct, land, facing, my_len, my_id, my_tail_pos, map_w, map_h);
+                        bool const safe = !sp.is_cul_de_sac && !sp.corridor_has_teammate && !cuts_off_ally(ct, land, tiles[k - 2]) &&
+                                          (sp.has_portal || sp.can_reach_tail || sp.total_space >= my_len + 6);
+                        if (safe) {
+                            best_val = val;
+                            best_path = path;
+                        }
                     }
-                    if (bad) continue;
-                    // Only a real race: an enemy head reaches the pearl as
-                    // soon as our walk would. A free double-pearl sprint just
-                    // pays a segment to save one round (opp never does it).
-                    if (enemy_race > 2) continue;
-                    int const val = 1 + (t1->has_pearl() ? 2 : 0);
-                    if (val <= snatch_val) continue;
-                    SpaceEvaluation const sp = evaluate_space_safety(ct, step2, d2, my_len, my_id, my_tail_pos, map_w, map_h);
-                    if (sp.is_cul_de_sac || sp.corridor_has_teammate) continue;
-                    if (cuts_off_ally(ct, step2, step1)) continue;
-                    if (!sp.has_portal && !sp.can_reach_tail && sp.total_space < my_len + 6) continue;
-                    snatch_val = val;
-                    snatch = {d1, d2};
                 }
-            }
-            if (!snatch.empty()) {
-                turn_moves(ct, snatch);
+                if (k >= max_steps) return;
+                Tile const* t = ct.get_tile(at);
+                for (Direction d : Direction::get_direction_list()) {
+                    if (d == facing.get_opposite()) continue;
+                    if (!t || !t->get_edge(d).is_passable() || t->get_edge(d).is_portal() || g_macro.is_kelp(at, d)) continue;
+                    Position const nx = at.add_dir(d);
+                    Tile const* nt = ct.get_tile(nx);
+                    if (!nt || nt->get_dragon() || on_body(nx) || nx == head_pos) continue;
+                    if (std::find(tiles.begin(), tiles.end(), nx) != tiles.end()) continue;
+                    bool c = contested;
+                    int pe = pearls;
+                    if (nt->has_pearl()) {
+                        pe++;
+                        for (Position const& r : racers)
+                            if (torus_dist(nx.x, nx.y, r.x, r.y, map_w, map_h) <= k + 1) c = true;
+                    }
+                    path.push_back(d);
+                    tiles.push_back(nx);
+                    self(self, nx, d, pe, c);
+                    path.pop_back();
+                    tiles.pop_back();
+                }
+            };
+            if (!racers.empty() && max_steps >= 2) search(search, head_pos, current_facing, 0, false);
+            if (!best_path.empty()) {
+                turn_moves(ct, best_path);
                 finish_turn(ct);
                 continue;
             }
@@ -1686,7 +1779,7 @@ int main() {
         // Rooms (room.hpp): inside a one-door looped pocket, take only moves
         // (or a split) that keep a proven way back out.
         if (!feeding && P.rooms) {
-            room::Decision const rd = room::plan(ct, chamber_world, my_body.data(), traced, my_len);
+            room::Decision const rd = room::plan(ct, chamber_world, room_body.data(), room_traced, my_len);
             if (rd.kind == room::Decision::SPLIT) {
                 turn_split(ct, rd.child);
                 finish_turn(ct);
@@ -1760,6 +1853,11 @@ int main() {
         bool const frontier_scout = g_strat.on_map("trophy");
         bool enemy_head_seen = false;
         for (auto const& e : enemies) enemy_head_seen |= e.is_head;
+        // Contested ground: with an enemy head within 4 every pearl here is
+        // one it may take, so pearls pull harder (it loses what we eat).
+        double pearl_mult = 1.0;
+        for (auto const& e : enemies)
+            if (e.is_head && torus_dist(head_pos.x, head_pos.y, e.pos.x, e.pos.y, map_w, map_h) <= 4) pearl_mult = P.contested_pearl_boost;
 
         // Ouroboros coil: distance to our tail on the move graph, so the coil
         // may run through a portal pair (a portal loop of C tiles holds a body
@@ -1896,7 +1994,8 @@ int main() {
                     double const expected = g_strat.pit_pearls(head_pos, dir);
                     moves[i].cul_de_sac = true;
                     moves[i].kelp_tunnel = expected >= 0;  // pit_pearls is -1 unless the map walls it in
-                    moves[i].tunnel_pearls = std::max<double>(safety.pit_pearls, expected);
+                    moves[i].tunnel_pearls = std::max<double>(safety.pit_pearls, expected) +
+                                             g_strat.pit_return_pearls(head_pos, dir, my_len);
                 }
                 if (safety.is_cul_de_sac && !pit_harvest && !outlives_game) {
                     double const tp = moves[i].tunnel_pearls;
@@ -1926,7 +2025,7 @@ int main() {
                 // to walk in on the old space rules and die in crowded rooms).
                 bool room_ok = false;
                 if (P.rooms && !safety.is_cul_de_sac && room::is_entry(ct, chamber_world, head_pos, nxt)) {
-                    int const room_pearls = am_king ? -1 : room::entry_pearls(ct, chamber_world, my_body.data(), traced, my_len, nxt);
+                    int const room_pearls = am_king ? -1 : room::entry_pearls(ct, chamber_world, room_body.data(), room_traced, my_len, nxt);
                     if (room_pearls < 0) {
                         moves[i].is_hard_invalid = true;
                         continue;
@@ -2040,11 +2139,11 @@ int main() {
 
             // 2. High-Priority Voronoi Pearl Appetite
             if (moves[i].on_pearl) {
-                score += 35000.0;
+                score += 35000.0 * pearl_mult;
             } else if (moves[i].on_spawning_pearl) {
-                score += 15000.0;
+                score += 15000.0 * pearl_mult;
             } else if (moves[i].dist_to_pearl < INF_DIST) {
-                score += (25.0 - std::min(moves[i].dist_to_pearl, 25)) * 420.0 * P.pearl_pull * P.voronoi_weight;
+                score += (25.0 - std::min(moves[i].dist_to_pearl, 25)) * 420.0 * P.pearl_pull * P.voronoi_weight * pearl_mult;
             }
 
             // 3a. Macro Commander utility (macro_commander.hpp)
@@ -2069,12 +2168,13 @@ int main() {
                 score += g_macro_genome.w_voronoi * voronoi_territory(ct, nxt, map_w);
             }
 
-            // 3. High-Value Kamikaze Threat Chasing
-            if (g_strat.may_trade(ct) && my_len <= 3) {
+            // 3. Hunting: a short dragon closes on an enemy head to trade
+            // heads with it (the ram itself is the adjacent-head move above).
+            if (g_strat.may_trade(ct) && my_len <= 3 && !feeding) {
                 for (const auto& e : enemies) {
-                    if (e.is_head && (e.length >= 4 || e.length > my_len)) {
+                    if (e.is_head && hunt_target(e)) {
                         int dist_to_target = torus_dist(nxt.x, nxt.y, e.pos.x, e.pos.y, map_w, map_h);
-                        score += (10.0 - std::min(dist_to_target, 10)) * 3500.0;
+                        score += (10.0 - std::min(dist_to_target, 10)) * 3500.0 * P.hunt_pull;
                     }
                 }
             }
