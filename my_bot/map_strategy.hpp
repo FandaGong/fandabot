@@ -130,6 +130,8 @@ struct Profile {
     double lookahead_ms = 15.0;        // at most this much of the turn...
     double lookahead_until_ms = 55.0;  // ...and never past this far into it
     double lookahead_trap_penalty = 150000.0;  // a step every line of which dies
+    int lookahead_depth = 3;             // moves imagined (2 always, 3 while time allows)
+    double lookahead_weight = 150.0;     // per gut-check point below the best step
     // Kamikaze sprint (a 2-3 long dragon sprints 2 steps onto a longer
     // enemy head). It read enemy lengths that were always 0, so it never
     // fired; once they were real it bled the team out (eliminated on Trophy

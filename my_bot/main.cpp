@@ -1059,6 +1059,7 @@ int main() {
     auto [ct, game] = unswbc::init();
     auto const [map_w, map_h] = game.get_map_size();
     g_macro.init(map_w, map_h);
+    look::memory().init(map_w, map_h);
 
     Position const map_center(map_w / 2, map_h / 2);
     std::vector<Position> claimed_pearl_targets;
@@ -1076,6 +1077,7 @@ int main() {
         int const round = game.get_round_num();
 
         g_macro.decrement_timers();
+        look::memory().update(ct, round);
 
         // Map detection: general profile until one known map matches.
         g_strat.begin_turn(ct, game);
@@ -2428,22 +2430,31 @@ int main() {
                     }
                     firsts[i] = true;
                 }
-                std::vector<Position> enemy_heads;
-                for (auto const& e : enemies) if (e.is_head) enemy_heads.push_back(e.pos);
                 look::Config cfg;
                 cfg.deadline = look::Clock::now() + std::chrono::microseconds(static_cast<long>(budget * 1000.0));
-                cfg.avoid_enemy_heads = !(g_strat.may_trade(ct) && my_len <= 3);
+                cfg.round = round;
+                cfg.max_depth = P.lookahead_depth;
+                cfg.hunter = g_strat.may_trade(ct) && my_len <= 3;
                 look::Result const la = look::search(ct, chamber_world, map_w, map_h, room_body.data(), room_traced, my_len,
-                                                     visible_pearls, enemy_heads, firsts, cfg);
-                // A veto, not a vote: the scores above are tuned, and adding
-                // the line values to them lost games the bot otherwise won
-                // (Trophy, Devil). Only a step whose every line dies within
-                // the horizon, while another step lives, is marked down.
+                                                     visible_pearls, firsts, cfg);
                 if (la.depth >= 2) {
+                    // A step every line of which dies is marked down hard
+                    // (when another step lives); the others get their gut
+                    // check against the best step's, at a weight small next
+                    // to the tuned scores above (adding the raw values lost
+                    // games the bot otherwise won).
                     bool some_live = false;
-                    for (int i = 0; i < 4; ++i) some_live |= firsts[i] && la.value[i] > -50.0;
-                    for (int i = 0; i < 4 && some_live; ++i)
-                        if (firsts[i] && la.value[i] <= -50.0) moves[i].score -= P.lookahead_trap_penalty;
+                    double best_v = -1e18;
+                    for (int i = 0; i < 4; ++i) {
+                        if (!firsts[i] || la.dies[i]) continue;
+                        some_live = true;
+                        best_v = std::max(best_v, la.value[i]);
+                    }
+                    for (int i = 0; i < 4 && some_live; ++i) {
+                        if (!firsts[i]) continue;
+                        if (la.dies[i]) moves[i].score -= P.lookahead_trap_penalty;
+                        else moves[i].score += P.lookahead_weight * (la.value[i] - best_v);
+                    }
                 }
             }
         }
