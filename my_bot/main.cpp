@@ -694,6 +694,9 @@ struct MoveCandidate {
 static std::vector<Position> g_trail;
 // Our last 64 head positions: where our body lies beyond sight (split gate).
 static std::vector<Position> g_body_trail;
+// Born mid-game 4+ long: the child of a harpoon, airlock or emergency split,
+// its tail wherever the trouble was (set on our first turn).
+static bool g_born_big = false;
 static int g_just_exited_portal_id = -1;
 static std::vector<Position> g_known_active_pearls;
 static Position g_king_pos(-1, -1);
@@ -1027,6 +1030,7 @@ int main() {
         g_macro.visit_heatmap[head_idx]++;
         g_trail.push_back(head_pos);
         if (g_trail.size() > 24) g_trail.erase(g_trail.begin());
+        if (g_body_trail.empty()) g_born_big = round > 0 && my_len >= 4;
         g_body_trail.push_back(head_pos);
         if (g_body_trail.size() > 64) g_body_trail.erase(g_body_trail.begin());
 
@@ -1421,12 +1425,14 @@ int main() {
             pocketed = chamber::in_pocket(ct, ChamberWorld{ct}, my_body[k]);
         for (int k = 0; k < std::min<int>(my_len, static_cast<int>(g_body_trail.size())) && !pocketed; ++k)
             pocketed = chamber::in_pocket(ct, ChamberWorld{ct}, g_body_trail[g_body_trail.size() - 1 - k]);
-        // Our own trail must cover the whole body: we have walked (and seen)
-        // every tile the child could be born into. A harpoon child (the body
-        // reversing out of a tunnel) is a new process with no trail, its tail
-        // deep in a tube whose far end it never saw: it shed 2-long tails into
-        // the dead end, one after another, and each died there.
-        bool const body_known = static_cast<int>(g_body_trail.size()) >= my_len;
+        // A dragon born long waits until its own trail covers its whole body
+        // (it has walked, and seen, every tile its child could be born on). A
+        // harpoon child (the body reversing out of a tunnel) has no trail and
+        // its tail deep in a tube whose far end it never saw: it shed 2-long
+        // tails into the dead end, one after another, and each died there.
+        // Everyone else splits as soon as before (gating them all cost ~10%
+        // of the dragons at r50).
+        bool const body_known = !g_born_big || static_cast<int>(g_body_trail.size()) >= my_len;
         if (allow_split && my_len >= required_split_len && ct.can_split(2) && !tail_on_portal && !pocketed && body_known &&
             split_child_has_exit(ct, my_body.data(), traced, my_len, P.tunnel_min_pearls)) {
             turn_split(ct, 2);
@@ -1694,7 +1700,7 @@ int main() {
             }
         }
         if (!feeding) {
-            chamber::Decision const cd = chamber::plan(ct, chamber_world, P.chamber_airlock);
+            chamber::Decision const cd = chamber::plan(ct, chamber_world, P.chamber_airlock, P.tunnel_min_pearls);
             if (cd.kind == chamber::Decision::SPLIT) {
                 turn_split(ct, cd.child);
                 finish_turn(ct);
