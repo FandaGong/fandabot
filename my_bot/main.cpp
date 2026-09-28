@@ -2439,10 +2439,9 @@ int main() {
                                                      visible_pearls, firsts, cfg);
                 if (la.depth >= 2) {
                     // A step every line of which dies is marked down hard
-                    // (when another step lives); the others get their gut
-                    // check against the best step's, at a weight small next
-                    // to the tuned scores above (adding the raw values lost
-                    // games the bot otherwise won).
+                    // (when another step lives); the others may get their gut
+                    // check against the best step's (P.lookahead_weight, off
+                    // by default: it lost games the veto alone won).
                     bool some_live = false;
                     double best_v = -1e18;
                     for (int i = 0; i < 4; ++i) {

@@ -131,7 +131,12 @@ struct Profile {
     double lookahead_until_ms = 55.0;  // ...and never past this far into it
     double lookahead_trap_penalty = 150000.0;  // a step every line of which dies
     int lookahead_depth = 3;             // moves imagined (2 always, 3 while time allows)
-    double lookahead_weight = 150.0;     // per gut-check point below the best step
+    // Per gut-check point below the best step. 0: the look-ahead only vetoes
+    // steps every line of which dies. Sandbox, 12 seeded games vs the veto
+    // alone: 150 won 1/12 (vs 9/12), 15 lost one of 8 the veto won; the tuned
+    // scores above already weigh length, room and enemy heads, and a second
+    // opinion on top pulled moves off them.
+    double lookahead_weight = 0.0;
     // Kamikaze sprint (a 2-3 long dragon sprints 2 steps onto a longer
     // enemy head). It read enemy lengths that were always 0, so it never
     // fired; once they were real it bled the team out (eliminated on Trophy
