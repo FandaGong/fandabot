@@ -396,6 +396,14 @@ bool in_pocket(Controller const& ct, World const& world, Position head) {
             Position door = head;
             for (int k = 0; k < std::abs(dx); ++k) door = door.add_dir(dx > 0 ? Direction::EAST : Direction::WEST);
             for (int k = 0; k < std::abs(dy); ++k) door = door.add_dir(dy > 0 ? Direction::SOUTH : Direction::NORTH);
+            // A door stands in a gap: a tile open on all four sides never
+            // cuts a pocket off that a tile in the gap beside it does not
+            // (which is tested too). Skipping them spares a flood each; this
+            // test ran for every segment on a split turn (~60M CPU points on a
+            // long dragon, the turn limit being 100M).
+            int open_sides = 0;
+            for (Direction d : Direction::get_direction_list()) open_sides += !world.wall(door, d);
+            if (open_sides == 4) continue;
             int pearls = 0;
             if (analyze_chamber(ct, world, head, door, pearls) <= CHAMBER_MAX) return true;
         }

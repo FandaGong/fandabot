@@ -5,6 +5,7 @@
 #include "chamber_tactics.hpp"
 #include "squeeze.hpp"
 #include "room.hpp"
+#include "lookahead.hpp"
 #include "macro_scaling.hpp"
 #include "macro_commander.hpp"
 
@@ -610,6 +611,33 @@ PitScan scan_pit(Controller const& ct, Position start, Direction move_dir, int m
     return r;
 }
 
+// A one-wide tube entered by moving d onto `start` that dead-ends, or runs
+// out of sight still one wide (a new process has not seen its far end: a
+// harpoon's child faces the next tunnel along, whose end is 4+ tiles off).
+bool blind_tube(Controller const& ct, Position start, Direction move_dir) {
+    Position curr = start, prev(-1, -1);
+    for (int depth = 0; depth < 16; ++depth) {
+        if (!ct.get_tile(curr)) return depth > 0;
+        int exits = 0;
+        Position next_pos = curr;
+        for (Direction d : Direction::get_direction_list()) {
+            if (depth == 0 && d == move_dir.get_opposite()) continue;
+            Position p;
+            int const st = pocket_step(ct, curr, d, p);
+            if (st < 0) continue;
+            if (st == 0) return false;
+            if (depth > 0 && p == prev) continue;
+            exits++;
+            next_pos = p;
+        }
+        if (exits == 0) return true;
+        if (exits > 1) return false;
+        prev = curr;
+        curr = next_pos;
+    }
+    return false;
+}
+
 // Tree pocket: the kelp-only region entered by stepping head -> start, not
 // crossing back over the head tile, is bounded, portal-free and has no loop.
 // A dragon cannot turn round in a tree, so a short one that goes in dies at a
@@ -715,6 +743,8 @@ static std::vector<Position> g_body_trail;
 // Born mid-game 4+ long: the child of a harpoon, airlock or emergency split,
 // its tail wherever the trouble was (set on our first turn).
 static bool g_born_big = false;
+// Born mid-game at all: a split child (set on our first turn).
+static bool g_born_child = false;
 static int g_just_exited_portal_id = -1;
 static std::vector<Position> g_known_active_pearls;
 static Position g_king_pos(-1, -1);
@@ -1034,6 +1064,10 @@ int main() {
     std::vector<Position> claimed_pearl_targets;
 
     while (unswbc::update(ct, game)) {
+        auto const turn_start = look::Clock::now();
+        // Milliseconds into this turn on our own clock (on the judge: millions
+        // of CPU points; 100 is death).
+        auto turn_ms = [&] { return std::chrono::duration<double, std::milli>(look::Clock::now() - turn_start).count(); };
         Position const head_pos = ct.get_position();
         Direction const current_facing = ct.get_dir();
         int const my_id = ct.get_id();
@@ -1069,7 +1103,10 @@ int main() {
         g_macro.visit_heatmap[head_idx]++;
         g_trail.push_back(head_pos);
         if (g_trail.size() > 24) g_trail.erase(g_trail.begin());
-        if (g_body_trail.empty()) g_born_big = round > 0 && my_len >= 4;
+        if (g_body_trail.empty()) {
+            g_born_big = round > 0 && my_len >= 4;
+            g_born_child = round > 0;
+        }
         g_body_trail.push_back(head_pos);
         if (g_body_trail.size() > 64) g_body_trail.erase(g_body_trail.begin());
 
@@ -1478,11 +1515,6 @@ int main() {
         // one (a long farmer leaving a 4x4 room split three children into it).
         // Beyond sight our own trail says where the body lies (a 20-long
         // farmer 4 tiles out of its room split 3 children into it).
-        bool pocketed = false;
-        for (int k = 0; k < std::max(traced, 1) && !pocketed; ++k)
-            pocketed = chamber::in_pocket(ct, ChamberWorld{ct}, my_body[k]);
-        for (int k = 0; k < std::min<int>(my_len, static_cast<int>(g_body_trail.size())) && !pocketed; ++k)
-            pocketed = chamber::in_pocket(ct, ChamberWorld{ct}, g_body_trail[g_body_trail.size() - 1 - k]);
         // A dragon born long waits until its own trail covers its whole body
         // (it has walked, and seen, every tile its child could be born on). A
         // harpoon child (the body reversing out of a tunnel) has no trail and
@@ -1491,8 +1523,17 @@ int main() {
         // Everyone else splits as soon as before (gating them all cost ~10%
         // of the dragons at r50).
         bool const body_known = !g_born_big || static_cast<int>(g_body_trail.size()) >= my_len;
-        if (allow_split && my_len >= required_split_len && ct.can_split(2) && !tail_on_portal && !pocketed && body_known &&
-            split_child_has_exit(ct, my_body.data(), traced, my_len, P.tunnel_min_pearls)) {
+        bool const may_grow_split = allow_split && my_len >= required_split_len && ct.can_split(2) && !tail_on_portal &&
+                                    body_known;
+        // The pocket test floods a region for every segment: it was 85% of a
+        // turn's CPU outside the look-ahead, so only a split about to happen
+        // pays for it.
+        bool pocketed = false;
+        for (int k = 0; may_grow_split && k < std::max(traced, 1) && !pocketed; ++k)
+            pocketed = chamber::in_pocket(ct, ChamberWorld{ct}, my_body[k]);
+        for (int k = 0; may_grow_split && k < std::min<int>(my_len, static_cast<int>(g_body_trail.size())) && !pocketed; ++k)
+            pocketed = chamber::in_pocket(ct, ChamberWorld{ct}, g_body_trail[g_body_trail.size() - 1 - k]);
+        if (may_grow_split && !pocketed && split_child_has_exit(ct, my_body.data(), traced, my_len, P.tunnel_min_pearls)) {
             turn_split(ct, 2);
             uint64_t p_msg = encode_sonar_64(MSG_PEARL_CLAIM, my_id, head_pos.x, head_pos.y, my_len - 2);
             queue_sonar(Direction::NORTH, p_msg);
@@ -1963,6 +2004,19 @@ int main() {
                 bool const outlives_game = rounds_left <= 25 &&
                     (safety.is_cul_de_sac ? safety.pit_depth >= rounds_left + 2 : safety.total_space >= rounds_left + 2);
                 bool pit_harvest = false;
+                // Rotation: a split child stays out of dead ends until it has
+                // walked a few turns past its own length. A harpoon's child
+                // is born on the tunnel mouth facing out, and where two
+                // tunnels face each other that is straight into the other
+                // one: it harpooned there, its child came back, and the pair
+                // hogged both tunnels (and the path past them) all game.
+                // Leaving lets others take a turn and the child split out.
+                bool const fresh_child = g_born_child &&
+                    static_cast<int>(g_body_trail.size()) < std::max(my_len, 4) + P.tunnel_cooldown;
+                if (fresh_child && non_portal_exits_now > 1 && (safety.is_cul_de_sac || blind_tube(ct, nxt, dir))) {
+                    moves[i].is_hard_invalid = true;
+                    continue;
+                }
                 if (safety.is_cul_de_sac && P.pit_harvest_min_pearls > 0 && my_len >= 3 &&
                     ct.get_unit_count() < game.get_unit_limit()) {
                     // Already inside a corridor: finish the job.
@@ -2025,7 +2079,12 @@ int main() {
                 // to walk in on the old space rules and die in crowded rooms).
                 bool room_ok = false;
                 if (P.rooms && !safety.is_cul_de_sac && room::is_entry(ct, chamber_world, head_pos, nxt)) {
-                    int const room_pearls = am_king ? -1 : room::entry_pearls(ct, chamber_world, room_body.data(), room_traced, my_len, nxt);
+                    // Each proof may search 20k states: late in a costly turn
+                    // the entry counts as unproven (we stay out) rather than
+                    // risk the turn's CPU limit.
+                    int const room_pearls = (am_king || turn_ms() > P.cpu_soft_ms)
+                                                ? -1
+                                                : room::entry_pearls(ct, chamber_world, room_body.data(), room_traced, my_len, nxt);
                     if (room_pearls < 0) {
                         moves[i].is_hard_invalid = true;
                         continue;
@@ -2345,6 +2404,48 @@ int main() {
             if (P.ally_cut_penalty > 0 && cuts_off_ally(ct, nxt)) score -= P.ally_cut_penalty;
 
             moves[i].score = score;
+        }
+
+        // -------------------------------------------------------------------
+        // 6d. Look-ahead (lookahead.hpp): play our own moves forward as deep
+        // as the turn's spare time allows and add the best line's value
+        // (steps survived, pearls eaten, enemy-head risk; a dead end we can
+        // split out of is a small loss) to each first step. A deliberate
+        // head-to-head trade is left as scored.
+        // -------------------------------------------------------------------
+        if (P.lookahead && !ouroboros && !feeding) {
+            double const spent = std::chrono::duration<double, std::milli>(look::Clock::now() - turn_start).count();
+            double const budget = std::min(P.lookahead_ms, P.lookahead_until_ms - spent);
+            if (budget >= 1.0) {
+                std::array<bool, 4> firsts{};
+                for (int i = 0; i < 4; ++i) {
+                    if (moves[i].is_hard_invalid) continue;
+                    Position land;
+                    if (chamber::step(chamber_world, head_pos, moves[i].dir, land) == 1) {
+                        Tile const* lt = ct.get_tile(land);
+                        DragonPart const* lp = lt ? lt->get_dragon() : nullptr;
+                        if (lp && lp->is_head() && lp->get_team() != ct.get_team()) continue;  // a trade
+                    }
+                    firsts[i] = true;
+                }
+                std::vector<Position> enemy_heads;
+                for (auto const& e : enemies) if (e.is_head) enemy_heads.push_back(e.pos);
+                look::Config cfg;
+                cfg.deadline = look::Clock::now() + std::chrono::microseconds(static_cast<long>(budget * 1000.0));
+                cfg.avoid_enemy_heads = !(g_strat.may_trade(ct) && my_len <= 3);
+                look::Result const la = look::search(ct, chamber_world, map_w, map_h, room_body.data(), room_traced, my_len,
+                                                     visible_pearls, enemy_heads, firsts, cfg);
+                // A veto, not a vote: the scores above are tuned, and adding
+                // the line values to them lost games the bot otherwise won
+                // (Trophy, Devil). Only a step whose every line dies within
+                // the horizon, while another step lives, is marked down.
+                if (la.depth >= 2) {
+                    bool some_live = false;
+                    for (int i = 0; i < 4; ++i) some_live |= firsts[i] && la.value[i] > -50.0;
+                    for (int i = 0; i < 4 && some_live; ++i)
+                        if (firsts[i] && la.value[i] <= -50.0) moves[i].score -= P.lookahead_trap_penalty;
+                }
+            }
         }
 
         // -------------------------------------------------------------------

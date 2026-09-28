@@ -91,6 +91,9 @@ struct Profile {
     // Tunnels: pearls a one-wide dead end must hold before any dragon goes in
     // on purpose (L + P >= 4 too), and score per pearl beyond the 2 it costs.
     int tunnel_min_pearls = 3;
+    // Turns past its own length a split child walks before it may enter a
+    // dead end (tunnel rotation, main.cpp).
+    int tunnel_cooldown = 3;
     double tunnel_value = 6000.0;
     // Forced towards a kelp tunnel with < 2 pearls, a len <= 4 dragon dies
     // outside instead of entering (self-play: 1/16 vs 9/16 without; off).
@@ -116,6 +119,17 @@ struct Profile {
     // Pearl pull multiplier while an enemy head is within 4 of us: take the
     // pearls it is also after first.
     double contested_pearl_boost = 1.6;
+    // Look-ahead (lookahead.hpp): search our own next moves as deep as the
+    // time allows, and add weight x the best line's value to each move.
+    // Times are the bot's own clock, which on the judge is virtual: 1 ms per
+    // million CPU points, and a turn that spends 100M points dies. The rest
+    // of a turn costs ~35M points at the median and up to ~80M at p99, so
+    // the search takes what is left under a margin.
+    double cpu_soft_ms = 50.0;  // past this, optional costly proofs are skipped (safe defaults)
+    bool lookahead = true;
+    double lookahead_ms = 15.0;        // at most this much of the turn...
+    double lookahead_until_ms = 55.0;  // ...and never past this far into it
+    double lookahead_trap_penalty = 150000.0;  // a step every line of which dies
     // Kamikaze sprint (a 2-3 long dragon sprints 2 steps onto a longer
     // enemy head). It read enemy lengths that were always 0, so it never
     // fired; once they were real it bled the team out (eliminated on Trophy
