@@ -275,25 +275,6 @@ bool cuts_off_ally(Controller const& ct, Position land, Position also = Position
     return false;
 }
 
-// A split child's head is our tail tile and it moves last this round, while
-// the parent stands still: it needs a step off our body onto a free tile (or
-// one a tail is about to leave). 499 children in 30 self-play games were born
-// with none and died on their first move, 437 of them the big L-2 piece.
-bool split_child_has_exit(Controller const& ct, Position const* body, int traced, int len) {
-    if (len < 2 || traced < len) return true;  // tail out of sight: can't tell
-    Position const tail = body[len - 1];
-    Tile const* tt = ct.get_tile(tail);
-    for (Direction d : Direction::get_direction_list()) {
-        if ((tt && !tt->get_edge(d).is_passable()) || g_macro.is_kelp(tail, d)) continue;
-        Position x;
-        if (!graph_step(ct, tail, d, x)) return true;  // unknown portal exit
-        if (std::find(body, body + len, x) != body + len) continue;
-        Tile const* xt = ct.get_tile(x);
-        if (!xt || !xt->get_dragon() || is_tail_part(ct, x)) return true;
-    }
-    return false;
-}
-
 // Move-graph distance (portals included) from `from` to each tile within
 // max_d, not through dragon parts; INF_DIST where not reached.
 static int16_t g_graph_dist[MAX_TILES];
@@ -747,6 +728,39 @@ struct ChamberWorld {
         return std::find(g_known_active_pearls.begin(), g_known_active_pearls.end(), p) != g_known_active_pearls.end();
     }
 };
+
+// A split child's head is our tail tile and it moves last this round, while
+// the parent stands still: it needs a step off our body onto a free tile (or
+// one a tail is about to leave). 499 children in 30 self-play games were born
+// with none and died on their first move, 437 of them the big L-2 piece.
+// Only a dragon with a higher id than ours moves between our split and the
+// child's first move: a lower id's tail stays put (the harpoon's 2-long tip,
+// stuck at the dead end, is the parent: its tail never leaves).
+// min_pit_pearls >= 0: a step into a one-wide dead end holding fewer pearls
+// is no exit either (a child sent down a bare tunnel dies at its end).
+bool split_child_has_exit(Controller const& ct, Position const* body, int traced, int len, int min_pit_pearls = -1) {
+    if (len < 2 || traced < len) return true;  // tail out of sight: can't tell
+    Position const tail = body[len - 1];
+    Tile const* tt = ct.get_tile(tail);
+    for (Direction d : Direction::get_direction_list()) {
+        if ((tt && !tt->get_edge(d).is_passable()) || g_macro.is_kelp(tail, d)) continue;
+        Position x;
+        if (!graph_step(ct, tail, d, x)) return true;  // unknown portal exit
+        if (std::find(body, body + len, x) != body + len) continue;
+        Tile const* xt = ct.get_tile(x);
+        DragonPart const* xp = xt ? xt->get_dragon() : nullptr;
+        if (xp && !(xp->get_id() > ct.get_id() && is_tail_part(ct, x))) continue;
+        if (min_pit_pearls >= 0 && !(xt && xt->get_edge(d).is_portal())) {
+            chamber::Chamber c;
+            int pearls = 0;
+            if (chamber::analyze_chamber(ct, ChamberWorld{ct}, x, tail, pearls, &c) <= chamber::CHAMBER_MAX &&
+                c.linear() && pearls < min_pit_pearls)
+                continue;
+        }
+        return true;
+    }
+    return false;
+}
 // This turn's action and sonars. finish_turn() sends the sonars from where the
 // head ends up (the engine casts them after the action), so every path, early
 // exits included, announces a portal mouth it stands on.
@@ -1214,8 +1228,14 @@ int main() {
             pocketed = chamber::in_pocket(ct, ChamberWorld{ct}, my_body[k]);
         for (int k = 0; k < std::min<int>(my_len, static_cast<int>(g_body_trail.size())) && !pocketed; ++k)
             pocketed = chamber::in_pocket(ct, ChamberWorld{ct}, g_body_trail[g_body_trail.size() - 1 - k]);
-        if (allow_split && my_len >= required_split_len && ct.can_split(2) && !tail_on_portal && !pocketed &&
-            split_child_has_exit(ct, my_body.data(), traced, my_len)) {
+        // Our own trail must cover the whole body: we have walked (and seen)
+        // every tile the child could be born into. A harpoon child (the body
+        // reversing out of a tunnel) is a new process with no trail, its tail
+        // deep in a tube whose far end it never saw: it shed 2-long tails into
+        // the dead end, one after another, and each died there.
+        bool const body_known = static_cast<int>(g_body_trail.size()) >= my_len;
+        if (allow_split && my_len >= required_split_len && ct.can_split(2) && !tail_on_portal && !pocketed && body_known &&
+            split_child_has_exit(ct, my_body.data(), traced, my_len, P.tunnel_min_pearls)) {
             turn_split(ct, 2);
             uint64_t p_msg = encode_sonar_64(MSG_PEARL_CLAIM, my_id, head_pos.x, head_pos.y, my_len - 2);
             queue_sonar(Direction::NORTH, p_msg);
