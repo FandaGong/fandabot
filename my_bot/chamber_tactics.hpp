@@ -230,10 +230,36 @@ Decision airlock(Controller const& ct, World const& world, Chamber const& c, Pos
     return r;
 }
 
+// The harpoon's child is born with its head on our tail tile, facing away
+// from us: can it step off onto a free tile that is not a one-wide dead end
+// holding fewer than min_pit_pearls? body[0..n) are our segments, tail last
+// (a segment of ours not in it has moved off and counts as free).
 template <class World>
-Decision harpoon(Controller const& ct, World const& world, Chamber const& c, Position neck, int len) {
+bool tail_can_leave(Controller const& ct, World const& world, Position const* body, int n, int min_pit_pearls) {
+    Position const tail = body[n - 1];
+    for (Direction d : Direction::get_direction_list()) {
+        if (world.wall(tail, d)) continue;
+        if (world.portal(tail, d)) return true;
+        Position const x = tail.add_dir(d);
+        if (std::find(body, body + n, x) != body + n) continue;
+        Tile const* t = ct.get_tile(x);
+        DragonPart const* part = t ? t->get_dragon() : nullptr;
+        if (part && part->get_id() != ct.get_id()) continue;
+        Chamber pit;
+        int pearls = 0;
+        if (analyze_chamber(ct, world, x, tail, pearls, &pit) <= CHAMBER_MAX && pit.linear() && pearls < min_pit_pearls)
+            continue;
+        return true;
+    }
+    return false;
+}
+
+template <class World>
+Decision harpoon(Controller const& ct, World const& world, Chamber const& c, Position const* body, int nb, int len,
+                 int min_pit_pearls) {
     Decision r;
     Position const head = c.tiles[0];
+    Position const neck = body[1];
     bool blocked = true;
     for (Direction d : Direction::get_direction_list()) {
         if (world.wall(head, d)) continue;
@@ -245,7 +271,23 @@ Decision harpoon(Controller const& ct, World const& world, Chamber const& c, Pos
     }
     // Step on towards the pearls; once they are eaten (or the tube is
     // blocked) the head stays behind and the body reverses out.
-    if (c.pearls > 0 && !blocked) {
+    // The child is born on our tail, so split while that tail still has a
+    // way out: a step that drags it into a dead end would send the child
+    // down one too. Slithery's x=8 column (a tube at each end) looped
+    // forever: each harpoon's child walked into the far tube, ate its two
+    // pearls and harpooned back, a 2-long tip lost every other round.
+    bool keep_tail_out = false;
+    if (c.pearls > 0 && !blocked && nb == len && len >= 4 && ct.can_split(len - 2) &&
+        tail_can_leave(ct, world, body, len, min_pit_pearls)) {
+        Position next[CHAMBER_MAX + 3];
+        Position const np = head.add_dir(r.dir);
+        bool const eats = world.pearl(np);
+        int const n = eats ? len + 1 : len;  // eating keeps the tail where it is
+        next[0] = np;
+        for (int i = 1; i < n; ++i) next[i] = body[i - 1];
+        keep_tail_out = !tail_can_leave(ct, world, next, n, min_pit_pearls);
+    }
+    if (c.pearls > 0 && !blocked && !keep_tail_out) {
         r.kind = Decision::MOVE;
         return r;
     }
@@ -256,8 +298,10 @@ Decision harpoon(Controller const& ct, World const& world, Chamber const& c, Pos
 }
 
 // Chamber tactics for this turn. NONE means leave it to the general logic.
+// min_pit_pearls: a dead end the harpoon's child may be born facing (see
+// tail_can_leave).
 template <class World>
-Decision plan(Controller const& ct, World const& world) {
+Decision plan(Controller const& ct, World const& world, int min_pit_pearls = 3) {
     Decision none;
     int const len = ct.get_length();
     if (len < 4) return none;
@@ -275,7 +319,7 @@ Decision plan(Controller const& ct, World const& world) {
         int pearls = 0;
         if (analyze_chamber(ct, world, body[0], body[i], pearls, &c) > CHAMBER_MAX) return none;
         if (c.contains(body[i + 1])) continue;
-        if (i == 1 && c.linear()) return harpoon(ct, world, c, body[1], len);
+        if (i == 1 && c.linear()) return harpoon(ct, world, c, body, nb, len, min_pit_pearls);
         if (c.looped()) return c.visible ? airlock(ct, world, c, body[i], i, len) : none;
     }
     return none;
