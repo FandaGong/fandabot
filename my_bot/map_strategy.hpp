@@ -6,9 +6,11 @@
 // switches to a map-specific one as soon as exactly one known map is
 // consistent with everything it has seen:
 //   * the map size must match,
-//   * every visible edge must have the same type (open / kelp / portal),
-//   * a tile reports a countdown iff it can spawn pearls, and the countdown
-//     never exceeds the tile's max_gap.
+//   * every visible edge must have the same type (open / kelp / portal).
+// Pearl timings are NOT part of a map's identity: since the ladder rebalance
+// a map may come in variants with the same kelp and portals but completely
+// different spawners and gaps. Where pearls spawn and how often is learned
+// from what this dragon sees (see observe()), never read from map_db.
 // Verification continues every turn; any contradiction drops the dragon back
 // to the general strategy for the rest of the game.
 
@@ -61,6 +63,10 @@ struct Profile {
     int squeeze_trade_max_len = 3;     // longest dragon that may squeeze where the head can ram it
     // Teamwork: score cost of a step onto an allied head's last free exit.
     double ally_cut_penalty = 60000.0;
+    // Portal locks (main.cpp): a head on a portal mouth announces itself back
+    // through the portal. Ally portal head-to-heads 283 -> 13 in 30 self-play
+    // games; win rate vs the same bot without it 179-179-2.
+    bool portal_locks = true;
 
     // Multipliers on the general engine's score terms.
     double center_rush = 1.205;
@@ -82,6 +88,18 @@ struct Profile {
     // Harpoon (chamber_tactics.hpp): pearls a one-wide dead end must hold
     // before a long worker walks in (its 2-long head is left behind there).
     int harpoon_min_pearls = 3;
+    // Tunnels: pearls a one-wide dead end must hold before any dragon goes in
+    // on purpose (L + P >= 4 too), and score per pearl beyond the 2 it costs.
+    int tunnel_min_pearls = 3;
+    double tunnel_value = 6000.0;
+    // Forced towards a kelp tunnel with < 2 pearls, a len <= 4 dragon dies
+    // outside instead of entering (self-play: 1/16 vs 9/16 without; off).
+    bool tunnel_die_outside = false;
+    // Rooms (room.hpp): enter one-door rooms only with a proven way out and
+    // farm them (off: rooms are left to the old space rules), and the score
+    // per pearl for entering a safe room.
+    bool rooms = true;
+    double room_value = 6000.0;
     // Portal guillotine: an expendable worker (length <= max_len) camps the
     // exit of a portal that a visibly longer enemy head (by min_gain) stands
     // at. Coming through, it rams our head (an up-trade) or our neck (it dies).
@@ -151,8 +169,6 @@ public:
     // For each tile and direction: destination tile after moving, or -1 for kelp.
     std::vector<int> next;
     std::vector<uint8_t> edge_type;   // [tile * 4 + dir]: 0 open, 1 kelp, 2 portal
-    std::vector<float> rate;          // expected spawns per round when empty
-    std::vector<int16_t> min_gap, max_gap;
 
     void load(mapdb::MapInfo const& m) {
         info = &m;
@@ -161,20 +177,11 @@ public:
         int const n = w * h;
         edge_type.assign(n * 4, 0);
         next.assign(n * 4, -1);
-        rate.assign(n, 0.f);
-        min_gap.assign(n, 0);
-        max_gap.assign(n, 0);
 
         std::vector<int> north_pid(n, -1), west_pid(n, -1);
         for (int i = 0; i < m.num_portals; ++i) {
             auto const& p = m.portals[i];
             (p.side == 'N' ? north_pid : west_pid)[p.y * w + p.x] = p.id;
-        }
-        for (int t = 0; t < n; ++t) {
-            auto const g = m.gap_classes[m.gaps[t] - 'A'];
-            min_gap[t] = g.min_gap;
-            max_gap[t] = g.max_gap;
-            rate[t] = g.max_gap > 0 ? 2.f / float(g.min_gap + g.max_gap) : 0.f;
         }
         for (int y = 0; y < h; ++y) {
             for (int x = 0; x < w; ++x) {
@@ -295,7 +302,14 @@ public:
     bool known_portal(int x, int y, Direction d) const {
         return map_known() && map_.edge_type[map_.idx(x, y) * 4 + detail::dir_index(d)] == 2;
     }
-    bool known_spawner(int x, int y) const { return map_known() && map_.max_gap[map_.idx(x, y)] > 0; }
+    // Learned: a tile this dragon has seen reporting a pearl countdown.
+    bool known_spawner(int x, int y) const { return map_known() && spawner_[map_.idx(x, y)] == 1; }
+    // Learned spawns per round at a tile (0 if not a spawner or never seen).
+    float spawn_rate(int t) const {
+        if (spawner_[t] != 1) return 0.f;
+        float const gap = gap_n_[t] > 0 ? gap_sum_[t] / gap_n_[t] : mean_gap();
+        return 1.f / std::max(gap, 1.f);
+    }
 
     // Tile the head lands on when moving d (follows portals when the map is known).
     Position landing(Position head, Direction d) const {
@@ -383,11 +397,6 @@ private:
     static bool tile_consistent(mapdb::MapInfo const& m, unswbc::Tile const& tile) {
         Position const p = tile.get_position();
         int const t = p.y * m.w + p.x;
-        auto const g = m.gap_classes[m.gaps[t] - 'A'];
-        int const pt = tile.get_pearl_time();
-        if ((pt >= 0) != (g.max_gap > 0)) return false;
-        if (pt > g.max_gap) return false;
-
         char const here = m.edges[t] - '0';
         char const south = m.edges[detail::wrap(p.y + 1, m.h) * m.w + p.x] - '0';
         char const east = m.edges[p.y * m.w + detail::wrap(p.x + 1, m.w)] - '0';
@@ -445,12 +454,17 @@ private:
 
         int const n = m.w * m.h;
         seen_round_.assign(n, -1);
+        last_seen_.assign(n, -1);
+        counted_.assign(n, 0);
         spawn_due_.assign(n, -1);
         pearl_.assign(n, 0);
         head_dist_.assign(n, kFar);
         goal_dist_.assign(n, kFar);
         blocked_.assign(n, 0);
         value_.assign(n, 0.f);
+        spawner_.assign(n, -1);
+        gap_sum_.assign(n, 0.f);
+        gap_n_.assign(n, 0);
 
         // Which side of the map file are we? Original dragons know for sure from
         // their id; split children fall back to the team letter (team 0 = A).
@@ -494,21 +508,39 @@ private:
                 blocked_[t] = 1;
                 if (part->get_team() != ct.get_team() && part->is_head()) enemy_heads_.push_back(p);
             }
+            int const pt = tile.get_pearl_time();
+            bool const had = pearl_[t] && last_seen_[t] == round_ - 1;
+            if (tile.has_pearl() || pt >= 0) spawner_[t] = 1;
+            else if (spawner_[t] < 0) spawner_[t] = 0;
             if (tile.has_pearl()) {
                 pearl_[t] = 1;
             } else {
                 pearl_[t] = 0;
-                if (tile.get_pearl_time() >= 0) spawn_due_[t] = round_ + tile.get_pearl_time();
+                if (pt >= 0) {
+                    spawn_due_[t] = round_ + pt;
+                    // Eaten since last round: the fresh countdown is the gap drawn.
+                    if (had) {
+                        gap_sum_[t] += float(pt + 1);
+                        gap_n_[t]++;
+                        all_gap_sum_ += float(pt + 1);
+                        all_gap_n_++;
+                    }
+                }
+            }
+            last_seen_[t] = round_;
+            if (spawner_[t] >= 0 && !counted_[t]) {
+                counted_[t] = 1;
+                seen_tiles_++;
+                seen_spawners_ += spawner_[t] == 1;
             }
         }
-        // Mirror tiles share their countdown with the tiles we can see.
-        for (auto const& tile : ct.get_tiles()) {
-            Position const p = tile.get_position();
-            if (tile.get_pearl_time() < 0) continue;
-            Point const m = map_.mirror(p.x, p.y);
-            int const mt = map_.idx(m.x, m.y);
-            if (seen_round_[mt] != round_) spawn_due_[mt] = round_ + tile.get_pearl_time();
-        }
+    }
+
+    float mean_gap() const { return all_gap_n_ > 0 ? all_gap_sum_ / float(all_gap_n_) : 30.f; }
+    // Chance an unseen tile holds a pearl: the spawner share seen so far.
+    float unseen_prior() const {
+        float const share = seen_tiles_ >= 40 ? float(seen_spawners_) / float(seen_tiles_) : 0.2f;
+        return 0.5f * share;
     }
 
     void bfs(int source, std::vector<int>& dist, bool respect_blocked) const {
@@ -531,19 +563,17 @@ private:
 
     // Expected pearls at tile t if we arrive in `eta` rounds.
     float expected(int t, int eta) const {
-        if (map_.max_gap[t] <= 0) return 0.f;
+        if (spawner_[t] == 0) return 0.f;
+        if (spawner_[t] < 0) return unseen_prior();
         if (pearl_[t]) return round_ - seen_round_[t] <= 20 ? 1.f : 0.7f;
         int const arrive = round_ + eta;
         if (spawn_due_[t] >= 0) {
             if (arrive >= spawn_due_[t]) return seen_round_[t] == round_ || arrive - spawn_due_[t] < 30 ? 0.9f : 0.75f;
-            // After an attempt the next one is at least min_gap later, so a
-            // near-due tile is worth waiting beside.
+            // A near-due tile is worth waiting beside.
             return spawn_due_[t] - arrive <= 2 ? 0.4f : 0.f;
         }
-        // Never seen: chance the initial countdown has run out by arrival.
-        float const lo = map_.min_gap[t], hi = map_.max_gap[t];
-        float const p = (float(arrive) - lo + 1.f) / (hi - lo + 1.f);
-        return 0.85f * std::clamp(p, 0.f, 1.f);
+        // A spawner whose countdown we missed: chance it has spawned by arrival.
+        return 0.8f * std::min(1.f, float(arrive - seen_round_[t]) * spawn_rate(t));
     }
 
     void plan(Controller const& ct) {
@@ -567,7 +597,7 @@ private:
         int const n = map_.w * map_.h;
         for (int t = 0; t < n; ++t) {
             value_[t] = (head_dist_[t] < kFar && !blocked_[t]) ? expected(t, head_dist_[t]) : 0.f;
-            if (value_[t] > 0 && P.fountain_bias > 0) value_[t] *= 1.f + float(P.fountain_bias) * map_.rate[t];
+            if (value_[t] > 0 && P.fountain_bias > 0) value_[t] *= 1.f + float(P.fountain_bias) * spawn_rate(t);
         }
 
         double best = 0.0;
@@ -632,6 +662,13 @@ private:
 
     std::vector<int> seen_round_, spawn_due_;
     std::vector<uint8_t> pearl_, blocked_;
+    // Learned pearl knowledge (the map file's timings are not trusted).
+    std::vector<int8_t> spawner_;      // -1 never seen, 0 no, 1 spawns pearls
+    std::vector<float> gap_sum_;       // respawn gaps seen per tile
+    std::vector<int> gap_n_, last_seen_;
+    std::vector<uint8_t> counted_;
+    float all_gap_sum_ = 0.f;
+    int all_gap_n_ = 0, seen_tiles_ = 0, seen_spawners_ = 0;
     std::vector<int> head_dist_, goal_dist_;
     std::vector<float> value_;
     std::vector<Position> enemy_heads_;

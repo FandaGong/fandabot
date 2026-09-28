@@ -39,7 +39,6 @@ def render():
     w("")
     w("namespace mapdb {")
     w("")
-    w("struct GapClass { int16_t min_gap, max_gap; };")
     w("struct PortalEdge { int8_t x, y; char side; int16_t id; };  // side: 'N' or 'W' of tile (x, y)")
     w("struct Spawn { int8_t team; int16_t id; int8_t x, y; int8_t dir; };  // team 0 = A; dir = facing ('N','E','S','W')")
     w("")
@@ -49,8 +48,6 @@ def render():
     w("    int w, h;")
     w("    char symmetry;          // 'R' rotate 180, 'X' mirror x -> w-1-x, 'Y' mirror y -> h-1-y")
     w("    const char* edges;      // w*h chars, row-major: '0' + north_type + 3 * west_type (0 open, 1 kelp, 2 portal)")
-    w("    const char* gaps;       // w*h chars, row-major: 'A' + index into gap_classes")
-    w("    const GapClass* gap_classes;")
     w("    int num_portals;")
     w("    const PortalEdge* portals;")
     w("    int num_spawns;")
@@ -62,13 +59,12 @@ def render():
     for m in maps:
         key = os.path.splitext(m.file)[0].lower()
         ident = "".join(c if c.isalnum() else "_" for c in key)
-        classes = sorted(set(m.gap(x, y) for y in range(m.h) for x in range(m.w)))
-        assert len(classes) <= 26, m.file
-        cidx = {c: i for i, c in enumerate(classes)}
+        # No pearl timings: since the ladder rebalance a map comes in variants with
+        # the same kelp and portals but different spawners and gaps, so the bot
+        # identifies maps by layout only and learns pearls in play.
         edges = "".join(
             chr(ord("0") + edge_code(m.north.get((x, y), (0, -1))[0]) + 3 * edge_code(m.west.get((x, y), (0, -1))[0]))
             for y in range(m.h) for x in range(m.w))
-        gaps = "".join(chr(ord("A") + cidx[m.gap(x, y)]) for y in range(m.h) for x in range(m.w))
         portals = [(x, y, "N", pid) for (x, y), (t, pid) in sorted(m.north.items()) if t == 2]
         portals += [(x, y, "W", pid) for (x, y), (t, pid) in sorted(m.west.items()) if t == 2]
         ids = {}
@@ -88,7 +84,6 @@ def render():
             spawns.append((team, i, hx, hy, d))
 
         w(f"// {m.name} ({m.file}): {m.w}x{m.h}, symmetry {m.symmetry}")
-        w(f"inline constexpr GapClass {ident}_gaps[] = {{{', '.join(f'{{{a}, {b}}}' for a, b in classes)}}};")
         if portals:
             w(f"inline constexpr PortalEdge {ident}_portals[] = {{{', '.join(f'{{{x}, {y}, {chr(39)}{s}{chr(39)}, {p}}}' for x, y, s, p in portals)}}};")
         w(f"inline constexpr Spawn {ident}_spawns[] = {{{', '.join(f'{{{t}, {i}, {x}, {y}, {chr(39)}{d}{chr(39)}}}' for t, i, x, y, d in spawns)}}};")
@@ -96,13 +91,9 @@ def render():
         for y in range(m.h):
             w(f'    "{edges[y * m.w:(y + 1) * m.w]}"')
         w("    ;")
-        w(f"inline constexpr const char* {ident}_gap_map =")
-        for y in range(m.h):
-            w(f'    "{gaps[y * m.w:(y + 1) * m.w]}"')
-        w("    ;")
         w("")
         entries.append(
-            f'    {{"{key}", "{m.name}", {m.w}, {m.h}, \'{SYM[m.symmetry]}\', {ident}_edges, {ident}_gap_map, {ident}_gaps, '
+            f'    {{"{key}", "{m.name}", {m.w}, {m.h}, \'{SYM[m.symmetry]}\', {ident}_edges, '
             f'{len(portals)}, {ident + "_portals" if portals else "nullptr"}, {len(spawns)}, {ident}_spawns}},')
 
     w("inline constexpr MapInfo kMaps[] = {")
