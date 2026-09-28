@@ -52,6 +52,8 @@ def render():
     w("    const PortalEdge* portals;")
     w("    int num_spawns;")
     w("    const Spawn* spawns;")
+    w("    float kelp_density;     // kelp edges / all 2*w*h edges (macro_scaling.hpp)")
+    w("    int portal_pairs;")
     w("};")
     w("")
 
@@ -83,6 +85,8 @@ def render():
             d = {(0, -1): "N", (1, 0): "E", (0, 1): "S", (-1, 0): "W"}[(dx, dy)]
             spawns.append((team, i, hx, hy, d))
 
+        kelp = sum(1 for t, _ in list(m.north.values()) + list(m.west.values()) if t == 1)
+        kelp_density = kelp / (2 * m.w * m.h)
         w(f"// {m.name} ({m.file}): {m.w}x{m.h}, symmetry {m.symmetry}")
         if portals:
             w(f"inline constexpr PortalEdge {ident}_portals[] = {{{', '.join(f'{{{x}, {y}, {chr(39)}{s}{chr(39)}, {p}}}' for x, y, s, p in portals)}}};")
@@ -94,7 +98,8 @@ def render():
         w("")
         entries.append(
             f'    {{"{key}", "{m.name}", {m.w}, {m.h}, \'{SYM[m.symmetry]}\', {ident}_edges, '
-            f'{len(portals)}, {ident + "_portals" if portals else "nullptr"}, {len(spawns)}, {ident}_spawns}},')
+            f'{len(portals)}, {ident + "_portals" if portals else "nullptr"}, {len(spawns)}, {ident}_spawns, '
+            f'{kelp_density:.6f}f, {len(portals) // 2}}},')
 
     w("inline constexpr MapInfo kMaps[] = {")
     out.extend(entries)

@@ -17,6 +17,8 @@ struct MapInfo {
     const PortalEdge* portals;
     int num_spawns;
     const Spawn* spawns;
+    float kelp_density;     // kelp edges / all 2*w*h edges (macro_scaling.hpp)
+    int portal_pairs;
 };
 
 // Colosseum (Colosseum.map): 16x16, symmetry xy
@@ -486,21 +488,21 @@ inline constexpr const char* trophy_edges =
     ;
 
 inline constexpr MapInfo kMaps[] = {
-    {"colosseum", "Colosseum", 16, 16, 'R', colosseum_edges, 8, colosseum_portals, 2, colosseum_spawns},
-    {"arena", "Arena", 11, 11, 'R', arena_edges, 0, nullptr, 2, arena_spawns},
-    {"autarky", "Autarky", 54, 18, 'R', autarky_edges, 16, autarky_portals, 12, autarky_spawns},
-    {"big_empty", "Big Empty", 64, 64, 'R', big_empty_edges, 0, nullptr, 6, big_empty_spawns},
-    {"default", "Default", 32, 32, 'R', default_edges, 24, default_portals, 8, default_spawns},
-    {"default_small", "Default Small", 16, 16, 'R', default_small_edges, 0, nullptr, 4, default_small_spawns},
-    {"devil", "Devil", 32, 16, 'X', devil_edges, 0, nullptr, 6, devil_spawns},
-    {"portals", "Portals", 32, 16, 'R', portals_edges, 40, portals_portals, 6, portals_spawns},
-    {"prisoners_dilemma", "Prisoners Dilemma", 32, 16, 'R', prisoners_dilemma_edges, 8, prisoners_dilemma_portals, 6, prisoners_dilemma_spawns},
-    {"queen_of_spades", "Queen Of Spades", 25, 35, 'R', queen_of_spades_edges, 4, queen_of_spades_portals, 4, queen_of_spades_spawns},
-    {"schooltime", "Schooltime", 60, 40, 'X', schooltime_edges, 24, schooltime_portals, 6, schooltime_spawns},
-    {"slithery_fight", "Slithery Fight", 63, 27, 'R', slithery_fight_edges, 4, slithery_fight_portals, 14, slithery_fight_spawns},
-    {"stronghold", "stronghold", 48, 24, 'R', stronghold_edges, 8, stronghold_portals, 4, stronghold_spawns},
-    {"trauma", "Trauma", 48, 24, 'R', trauma_edges, 12, trauma_portals, 4, trauma_spawns},
-    {"trophy", "Trophy", 25, 25, 'X', trophy_edges, 2, trophy_portals, 4, trophy_spawns},
+    {"colosseum", "Colosseum", 16, 16, 'R', colosseum_edges, 8, colosseum_portals, 2, colosseum_spawns, 0.046875f, 4},
+    {"arena", "Arena", 11, 11, 'R', arena_edges, 0, nullptr, 2, arena_spawns, 0.090909f, 0},
+    {"autarky", "Autarky", 54, 18, 'R', autarky_edges, 16, autarky_portals, 12, autarky_spawns, 0.109053f, 8},
+    {"big_empty", "Big Empty", 64, 64, 'R', big_empty_edges, 0, nullptr, 6, big_empty_spawns, 0.000000f, 0},
+    {"default", "Default", 32, 32, 'R', default_edges, 24, default_portals, 8, default_spawns, 0.105469f, 12},
+    {"default_small", "Default Small", 16, 16, 'R', default_small_edges, 0, nullptr, 4, default_small_spawns, 0.140625f, 0},
+    {"devil", "Devil", 32, 16, 'X', devil_edges, 0, nullptr, 6, devil_spawns, 0.238281f, 0},
+    {"portals", "Portals", 32, 16, 'R', portals_edges, 40, portals_portals, 6, portals_spawns, 0.279297f, 20},
+    {"prisoners_dilemma", "Prisoners Dilemma", 32, 16, 'R', prisoners_dilemma_edges, 8, prisoners_dilemma_portals, 6, prisoners_dilemma_spawns, 0.125000f, 4},
+    {"queen_of_spades", "Queen Of Spades", 25, 35, 'R', queen_of_spades_edges, 4, queen_of_spades_portals, 4, queen_of_spades_spawns, 0.169143f, 2},
+    {"schooltime", "Schooltime", 60, 40, 'X', schooltime_edges, 24, schooltime_portals, 6, schooltime_spawns, 0.190208f, 12},
+    {"slithery_fight", "Slithery Fight", 63, 27, 'R', slithery_fight_edges, 4, slithery_fight_portals, 14, slithery_fight_spawns, 0.151088f, 2},
+    {"stronghold", "stronghold", 48, 24, 'R', stronghold_edges, 8, stronghold_portals, 4, stronghold_spawns, 0.131076f, 4},
+    {"trauma", "Trauma", 48, 24, 'R', trauma_edges, 12, trauma_portals, 4, trauma_spawns, 0.244792f, 6},
+    {"trophy", "Trophy", 25, 25, 'X', trophy_edges, 2, trophy_portals, 4, trophy_spawns, 0.070400f, 1},
 };
 inline constexpr int kNumMaps = sizeof(kMaps) / sizeof(kMaps[0]);
 
