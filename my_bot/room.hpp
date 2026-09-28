@@ -80,21 +80,25 @@ struct Model {
 // The room holding `inner` behind `door`, or false if there is none (not a
 // looped pocket, not all in sight, or a portal inside).
 // need_visible: every room tile in sight (a proof needs it; recognising the
-// room's shape does not).
+// room's shape does not). A room running through a portal is never all in
+// sight (vision stops at portals): on an identified map its layout is known,
+// and its unseen tiles are taken as spawners (they may grow us) with no
+// dragon in them.
 template <class World>
 bool build(Controller const& ct, World const& world, Position inner, Position door, Model& m, bool need_visible = true) {
     chamber::Chamber c;
     int pearls = 0;
     if (chamber::analyze_chamber(ct, world, inner, door, pearls, &c) > chamber::CHAMBER_MAX) return false;
-    if (!c.looped() || (need_visible && !c.visible)) return false;
+    if (!c.looped() || (need_visible && !c.visible && !c.through_portal)) return false;
     // A real door opens onto the rest of the map: some neighbour of it
     // outside the room leads to more than CHAMBER_MAX tiles. (A tile inside a
     // bigger room also cuts a smaller looped region off; it is not a way out.)
     bool opens = false;
     for (Direction d : Direction::get_direction_list()) {
-        if (world.wall(door, d)) continue;
-        if (world.portal(door, d)) { opens = true; break; }
-        Position const out = door.add_dir(d);
+        Position out;
+        int const st = chamber::step(world, door, d, out);
+        if (st < 0) continue;
+        if (st == 0) { opens = true; break; }
         if (c.contains(out)) continue;
         int p2 = 0;
         if (chamber::analyze_chamber(ct, world, out, door, p2) > chamber::CHAMBER_MAX) { opens = true; break; }
@@ -107,6 +111,10 @@ bool build(Controller const& ct, World const& world, Position inner, Position do
     for (int i = 0; i <= m.n; ++i) {
         Tile const* t = ct.get_tile(m.pos[i]);
         m.due[i] = -1;
+        if (!t) {
+            m.pearl[i] = world.pearl(m.pos[i]);
+            m.spawner[i] = c.through_portal || world.spawner(m.pos[i]);
+        }
         if (t) {
             m.pearl[i] = t->has_pearl();
             // A spawner under a body shows no countdown: remember it from earlier.
@@ -133,8 +141,9 @@ bool build(Controller const& ct, World const& world, Position inner, Position do
         for (int k = 0; k < 4; ++k) {
             m.nb[i][k] = -1;
             if (i == m.n) continue;  // from the door we are out
-            if (world.wall(m.pos[i], dirs[k]) || world.portal(m.pos[i], dirs[k])) continue;
-            m.nb[i][k] = m.find(m.pos[i].add_dir(dirs[k]));
+            Position np;
+            if (chamber::step(world, m.pos[i], dirs[k], np) != 1) continue;
+            m.nb[i][k] = m.find(np);
         }
     }
     // Other dragons move too: keep off their bodies and every tile their heads
@@ -300,19 +309,28 @@ template <class World>
 bool find_room(Controller const& ct, World const& world, Position head, Model& m) {
     bool found = false;
     Model cand;
-    for (int r = 1; r <= 7; ++r) {  // a 16-tile room's far corner is 6 from its door
-        for (int dy = -r; dy <= r; ++dy) {
-            int const ax = r - std::abs(dy);
-            for (int dx : {-ax, ax}) {
-                Position door = head;
-                for (int k = 0; k < std::abs(dx); ++k) door = door.add_dir(dx > 0 ? Direction::EAST : Direction::WEST);
-                for (int k = 0; k < std::abs(dy); ++k) door = door.add_dir(dy > 0 ? Direction::SOUTH : Direction::NORTH);
-                if (build(ct, world, head, door, cand) && (!found || cand.n > m.n)) {
-                    m = cand;
-                    found = true;
-                }
-                if (ax == 0) break;
-            }
+    // Door candidates: tiles within 7 steps on the move graph (a 16-tile
+    // room's far corner is 6 from its door; through a portal the door may
+    // lie anywhere on the map).
+    Position q[64];
+    int dist[64];
+    int qh = 0, qt = 0;
+    q[qt] = head;
+    dist[qt++] = 0;
+    while (qh < qt) {
+        Position const p = q[qh];
+        int const dp = dist[qh++];
+        if (dp > 0 && build(ct, world, head, p, cand) && (!found || cand.n > m.n)) {
+            m = cand;
+            found = true;
+        }
+        if (dp == 7) continue;
+        for (Direction d : Direction::get_direction_list()) {
+            Position np;
+            if (chamber::step(world, p, d, np) != 1) continue;
+            if (std::find(q, q + qt, np) != q + qt || qt == 64) continue;
+            q[qt] = np;
+            dist[qt++] = dp + 1;
         }
     }
     return found;
@@ -415,9 +433,10 @@ bool is_entry(Controller const& ct, World const& world, Position head, Position 
 template <class World>
 bool occupied_door(Controller const& ct, World const& world, Position door) {
     for (Direction d : Direction::get_direction_list()) {
-        if (world.wall(door, d) || world.portal(door, d)) continue;
+        Position in;
+        if (chamber::step(world, door, d, in) != 1) continue;
         Model m;
-        if (build(ct, world, door.add_dir(d), door, m) && (m.blocked & ((1u << m.n) - 1))) return true;
+        if (build(ct, world, in, door, m) && (m.blocked & ((1u << m.n) - 1))) return true;
     }
     return false;
 }
