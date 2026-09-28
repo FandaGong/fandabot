@@ -125,6 +125,10 @@ struct Profile {
     int ouroboros_margin = 4;            // ...when this much longer than any enemy it has seen
     int ouroboros_min_len = 12;
 
+    // Macro scaling (macro_scaling.hpp); defaults are the original behaviour.
+    int chamber_airlock = 1;             // free tiles a dragon looping in a pocket keeps ahead of its tail
+    double voronoi_weight = 1.0;         // multiplier on the pull towards our Voronoi share of pearls
+
     bool operator==(Profile const&) const = default;
     // Same behaviour, whatever the name.
     bool same_settings(Profile const& o) const {
@@ -264,7 +268,16 @@ public:
         }
     }
 
-    Profile const& profile() const { return *profile_; }
+    Profile const& profile() const { return *active(); }
+    // The profile detection picked (map profile or general), ignoring the macro model.
+    Profile const& base_profile() const { return *profile_; }
+    // Macro model (main.cpp, macro_classifier.hpp): a blended profile that
+    // stands in once the map is ruled out as a known one, or on every map when
+    // `everywhere` (the training harness). Null turns it off.
+    void set_macro_profile(Profile const* p, bool everywhere) {
+        macro_ = p;
+        macro_everywhere_ = everywhere;
+    }
     bool map_known() const { return state_ == State::Known; }
     // Still narrowing down candidates (a fresh split child re-detects).
     bool detecting() const { return state_ == State::Detecting; }
@@ -291,7 +304,7 @@ public:
     KnownMap const& known() const { return map_; }
 
     std::string label() const {
-        if (state_ == State::Known) return std::string("map:") + map_.info->key + " strat:" + profile_->name;
+        if (state_ == State::Known) return std::string("map:") + map_.info->key + " strat:" + active()->name;
         if (state_ == State::Failed) return "map:unknown strat:general";
         return "map:? (" + std::to_string(num_candidates_) + " candidates) strat:general";
     }
@@ -326,22 +339,22 @@ public:
         double bonus = 0.0;
         Position const land = landing(ct.get_position(), d);
 
-        if (map_known() && profile_->plan_weight > 0 && target_ >= 0) {
+        if (map_known() && active()->plan_weight > 0 && target_ >= 0) {
             int const g = goal_dist_[map_.idx(land.x, land.y)];
-            bonus -= profile_->plan_weight * std::min(g, 60);
+            bonus -= active()->plan_weight * std::min(g, 60);
         }
 
         // Short dragons are hunters, unless they are all the team has left.
-        bool const hunter = ct.get_length() < profile_->head_contact_min_len &&
-                            ct.get_unit_count() >= profile_->kamikaze_min_units;
-        if (profile_->head_contact_penalty > 0 && !hunter) {
+        bool const hunter = ct.get_length() < active()->head_contact_min_len &&
+                            ct.get_unit_count() >= active()->kamikaze_min_units;
+        if (active()->head_contact_penalty > 0 && !hunter) {
             // (Scaling by length lost Trophy 87 rounds vs a win: keep it flat.)
-            double const pen = profile_->head_contact_penalty;
+            double const pen = active()->head_contact_penalty;
             for (Position const& e : enemy_heads_) {
                 if (adjacent(land, e)) {
                     bonus -= pen;
-                } else if (profile_->head_near_fraction > 0 && within_two(land, e)) {
-                    bonus -= pen * profile_->head_near_fraction;
+                } else if (active()->head_near_fraction > 0 && within_two(land, e)) {
+                    bonus -= pen * active()->head_near_fraction;
                 }
             }
         }
@@ -351,7 +364,7 @@ public:
     int target() const { return target_; }
 
     bool may_trade(Controller const& ct) const {
-        return profile_->kamikaze && ct.get_unit_count() >= profile_->kamikaze_min_units;
+        return active()->kamikaze && ct.get_unit_count() >= active()->kamikaze_min_units;
     }
 
     // Walks the forced corridor entered by moving d from head. Returns the
@@ -577,7 +590,7 @@ private:
     }
 
     void plan(Controller const& ct) {
-        Profile const& P = *profile_;
+        Profile const& P = *active();
         target_ = -1;
         if (P.plan_weight <= 0) return;
 
@@ -658,6 +671,11 @@ private:
     int round_ = 0;
     int file_team_ = 0;
     Profile const* profile_ = &general_profile();
+    Profile const* macro_ = nullptr;
+    bool macro_everywhere_ = false;
+    Profile const* active() const {
+        return macro_ && (macro_everywhere_ || state_ == State::Failed) ? macro_ : profile_;
+    }
     KnownMap map_;
 
     std::vector<int> seen_round_, spawn_due_;

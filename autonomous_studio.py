@@ -20,6 +20,18 @@ One cycle (back to back, paced only by the server's 60 games/hour limit):
     python3 autonomous_studio.py --budget-total 10     # loop until $10 of claude spend
     python3 autonomous_studio.py --once --no-claude    # just scrim + digest
     python3 autonomous_studio.py --once --battles 261671   # reuse finished battles
+
+Genetic mode (--genetic) never calls claude and never edits the bot's code. Each cycle one
+candidate set of numeric knobs (tools/evolve.py: HyperParams and Profile defaults) is
+screened locally against the current bot, submitted, and played against a fixed panel of
+leaderboard opponents (--ga-opponents teams x --ga-maps maps). Its fitness is compared with
+the current bot's on the same panel (re-measured whenever a new panel is drawn, every
+--ga-pop candidates); if it beats it by --ga-min-gain it is written into my_bot/ and stays
+active, otherwise the previous submission is reactivated. The candidate is the active
+submission while its games run, so ranked ladder games in that window play it too.
+
+    python3 autonomous_studio.py --genetic                       # loop forever
+    python3 autonomous_studio.py --genetic --ga-opponents 2 --ga-maps 5 --once
 """
 import argparse
 import datetime as dt
@@ -41,6 +53,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 from replay_digest import behaviour_fp, digest  # noqa: E402
 import tactics  # noqa: E402
+import evolve  # noqa: E402
 from evolve import Evolver  # noqa: E402
 
 BOT_DIR = os.path.join(ROOT, "my_bot")
@@ -793,11 +806,11 @@ Declare which major system you are building in your summary.
 
 # ------------------------------------------------------------------ submit + evaluate
 
-def submit_and_activate(api, name, desc, a):
-    """Upload my_bot/, wait for the server build, make sure it is the playing version.
+def submit_and_activate(api, name, desc, a, bot_dir=BOT_DIR):
+    """Upload bot_dir (my_bot/), wait for the server build, make sure it is the playing version.
     Returns (previous active submission, new submission, error)."""
     prev = next((s for s in api.get("/submissions") if s.get("status") == "active"), None)
-    sub = subprocess.run(["unswbc", "submit", BOT_DIR, "-n", name, "-d", desc],
+    sub = subprocess.run(["unswbc", "submit", bot_dir, "-n", name, "-d", desc],
                          cwd=ROOT, capture_output=True, text=True)
     if sub.returncode != 0:
         return prev, None, "upload: " + (sub.stdout + sub.stderr).strip()[-300:]
@@ -1130,6 +1143,147 @@ def cycle(api, me, a):
     save_state(st)
     return True
 
+# ------------------------------------------------------------------ genetic mode (--genetic)
+
+GA_DIR = os.path.join(RUNS, "ga")
+GA_STATE = os.path.join(GA_DIR, "state.json")
+
+
+def ga_load():
+    try:
+        return json.load(open(GA_STATE))
+    except (OSError, ValueError):
+        return {}
+
+
+def ga_save(g):
+    os.makedirs(GA_DIR, exist_ok=True)
+    json.dump(g, open(GA_STATE, "w"), indent=1)
+
+
+def ga_panel_opponents(api, me, a):
+    """--ga-opponents teams from the ladder: the elo band just above us, else the top."""
+    lb = api.get("/leaderboard")
+    others = [t for t in lb if t.get("id") != me and t.get("hasBot", True)]
+    mine = next((t for t in lb if t.get("id") == me), None)
+    pool = []
+    if a.elo_band > 0 and mine and mine.get("elo") is not None:
+        band = a.elo_band
+        while len(pool) < a.ga_opponents and band <= 400:
+            pool = [t for t in others if mine["elo"] < t.get("elo", 0) <= mine["elo"] + band]
+            band += 50
+    if len(pool) < a.ga_opponents:
+        pool += [t for t in others[:a.top] if t not in pool]
+    pool = pool[:a.ga_opponents]
+    return [{"id": t["id"], "name": t["name"], "elo": t.get("elo")} for t in pool]
+
+
+def ga_play_panel(api, me, panel, live, run_dir, st):
+    """Play every panel opponent on the panel maps. Returns (fitness, games)."""
+    ids = []
+    for opp in panel["opponents"]:
+        ids += queue_batch(api, opp, panel["maps"], st)
+        save_state(st)
+    if not ids:
+        return None, []
+    details = wait_for(api, ids, 3600)
+    games = harvest(api, details, me, run_dir, {m["name"]: m["id"] for m in live})
+    # wins (draw = half) plus a small longest-dragon tiebreak, per game so partial batches compare
+    fit = sum(SCORE[g.outcome] + 0.01 * g.margin for g in games) / max(1, len(games))
+    return round(fit, 4), games
+
+
+def ga_cycle(api, me, a):
+    st = load_state()
+    st["cycle"] += 1
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M")
+    run_dir = os.path.join(RUNS, f"{stamp}-ga{st['cycle']}")
+    os.makedirs(run_dir, exist_ok=True)
+    save_state(st)
+    g = ga_load()
+    base = evolve.code_hash(BOT_DIR)
+    if g.get("base") != base:
+        knobs = evolve.discover(BOT_DIR)
+        g = {"base": base, "knobs": knobs, "evaluated": [], "panel": None, "gen": 0}
+        log(f"=== genetic: new base code; tuning {len(knobs)} knobs against the ladder")
+    knobs = g["knobs"]
+    live = sync_maps(api)
+    sync_quota(api, st)
+
+    # New generation: draw a panel and measure the current bot on it.
+    in_gen = [e for e in g["evaluated"] if e.get("gen") == g["gen"]]
+    if g["panel"] is None or len(in_gen) >= a.ga_pop:
+        g["gen"] += 1
+        opps = ga_panel_opponents(api, me, a)
+        maps = [m["id"] for m in live]
+        maps = random.sample(maps, min(a.ga_maps, len(maps)))
+        g["panel"] = {"opponents": opps, "maps": maps}
+        names = {m["id"]: m["name"] for m in live}
+        log(f"=== genetic gen {g['gen']}: panel {', '.join(o['name'] for o in opps)} on "
+            f"{', '.join(names[m] for m in maps)}; measuring the current bot")
+        active = next((x for x in api.get("/submissions") if x.get("status") == "active"), None)
+        fit, games = ga_play_panel(api, me, g["panel"], live, os.path.join(run_dir, "incumbent"), st)
+        if fit is None:
+            log("  could not play the panel; retrying next cycle")
+            g["panel"] = None
+            ga_save(g)
+            return True
+        g["incumbent"] = {"sub": active and active["id"], "fitness": fit}
+        log(f"  current bot: fitness {fit:+.3f} over {len(games)} games")
+        ga_save(g)
+
+    # Propose, screen locally, then spend server games.
+    genome = evolve.propose(knobs, g["evaluated"], key="delta")
+    cand = os.path.join(GA_DIR, "candidate")
+    shutil.rmtree(cand, ignore_errors=True)
+    shutil.copytree(BOT_DIR, cand, ignore=BUILD_JUNK)
+    evolve.apply(cand, knobs, genome)
+    diff = ", ".join(f"{k[1]} {k[3]:g}->{genome[k[1]]:g}" for k in knobs if abs(genome[k[1]] - k[3]) > 1e-9)
+    log(f"=== genetic gen {g['gen']} candidate {len(in_gen) + 1}/{a.ga_pop}: {diff or 'no change'}")
+    if a.ga_prefilter is not None:
+        res = evolve.score_local(cand, BOT_DIR, (101,), max(1, (os.cpu_count() or 2) - 1))
+        net = sum(res)
+        log(f"  local screen vs current bot: W{res.count(1)} L{res.count(-1)} (net {net:+d}, need >= {a.ga_prefilter})")
+        if net < a.ga_prefilter:
+            g["evaluated"].append({"genome": genome, "delta": -1.0, "gen": g["gen"], "screened_out": True})
+            ga_save(g)
+            return True
+    if a.no_submit:
+        log("  --no-submit: stopping before the server games")
+        return True
+    prev, new, err = submit_and_activate(api, f"ga-{stamp}", f"genetic candidate: {diff}"[:300], a, cand)
+    if err:
+        log(f"  candidate submission failed ({err})")
+        if prev:
+            api.call("POST", f"/submissions/{prev['id']}/activate")
+        return True
+    fit, games = ga_play_panel(api, me, g["panel"], live, run_dir, st)
+    inc = g["incumbent"]
+    if fit is None:
+        log("  candidate's panel games did not run; reactivating the current bot")
+        if inc.get("sub"):
+            api.call("POST", f"/submissions/{inc['sub']}/activate")
+        return True
+    delta = round(fit - inc["fitness"], 4)
+    g["evaluated"].append({"genome": genome, "delta": delta, "fitness": fit, "gen": g["gen"], "sub": new["id"]})
+    log(f"  candidate fitness {fit:+.3f} vs current {inc['fitness']:+.3f} (delta {delta:+.3f}) over {len(games)} games")
+    if delta >= a.ga_min_gain:
+        evolve.apply(BOT_DIR, knobs, genome)
+        add_anchor(BOT_DIR, st["cycle"])
+        log(f"  ADOPTED: written into my_bot/ and left active ({diff})")
+        with open(NOTES, "a") as f:
+            f.write(f"- {stamp} genetic: adopted {diff} (panel fitness {inc['fitness']:+.3f} -> {fit:+.3f} vs "
+                    f"{', '.join(o['name'] for o in g['panel']['opponents'])})\n\n")
+        g = {}  # the code hash changed: next cycle starts a fresh population around the new values
+    else:
+        if inc.get("sub"):
+            api.call("POST", f"/submissions/{inc['sub']}/activate")
+        log("  not better; current bot reactivated")
+    ga_save(g)
+    return True
+
+
+# ------------------------------------------------------------------ main
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1172,16 +1326,30 @@ def main():
     p.add_argument("--evolve-min", type=int, default=4,
                    help="evolved params must beat the current bot by this many net local wins (twice) to be used")
     p.add_argument("--always-improve", action="store_true", help="call claude even after a clean sweep")
+    p.add_argument("--genetic", action="store_true",
+                   help="no claude: tune numeric knobs by genetic search scored on server games vs ladder opponents")
+    p.add_argument("--ga-opponents", type=int, default=3, help="--genetic: leaderboard teams in the panel")
+    p.add_argument("--ga-maps", type=int, default=4, help="--genetic: maps per panel opponent")
+    p.add_argument("--ga-pop", type=int, default=6, help="--genetic: candidates per panel (then a new panel)")
+    p.add_argument("--ga-min-gain", type=float, default=0.1,
+                   help="--genetic: adopt a candidate that beats the current bot by this much panel fitness "
+                        "(fitness = mean win score per game + 0.01 x longest-dragon margin)")
+    p.add_argument("--ga-prefilter", type=int, default=-2,
+                   help="--genetic: skip candidates whose local net wins vs the current bot fall below this")
+    p.add_argument("--no-ga-prefilter", dest="ga_prefilter", action="store_const", const=None,
+                   help="--genetic: send every candidate to the server")
     a = p.parse_args()
     a.focus = max(2, a.focus)  # the last batch per opponent evaluates only, so 2 is the minimum
 
     os.makedirs(RUNS, exist_ok=True)
+    if a.genetic:
+        a.no_claude = True
     if shutil.which("claude") is None and not a.no_claude:
         sys.exit("`claude` CLI not found on PATH")
     if not anchors():
         add_anchor(BOT_DIR, 1)
     global EVOLVER
-    if not a.no_evolve:
+    if not a.no_evolve and not a.genetic:  # in --genetic the ladder GA owns tuning
         EVOLVER = Evolver(log=log)
     api = Api(load_key())
     me = api.get("/me")["team"]["id"]
@@ -1189,7 +1357,7 @@ def main():
     while True:
         go = True
         try:
-            go = cycle(api, me, a)
+            go = ga_cycle(api, me, a) if a.genetic else cycle(api, me, a)
         except KeyboardInterrupt:
             raise
         except Exception as e:  # noqa: BLE001 - keep the loop alive

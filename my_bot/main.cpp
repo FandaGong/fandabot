@@ -5,6 +5,8 @@
 #include "chamber_tactics.hpp"
 #include "squeeze.hpp"
 #include "room.hpp"
+#include "macro_scaling.hpp"
+#include "macro_commander.hpp"
 
 #include <algorithm>
 #include <array>
@@ -15,6 +17,8 @@
 // Map detection + per-map strategy (see map_strategy.hpp / map_profiles.hpp).
 // Kept outside the sandbox block so sandbox rewrites don't drop it.
 static mapstrat::Strategist g_strat;
+// Macro Commander genome (defaults in macro_commander.hpp, set by tools/optimize_macro.py).
+MacroGenome g_macro_genome;
 
 namespace {
 
@@ -458,7 +462,7 @@ struct SpaceEvaluation {
 };
 
 SpaceEvaluation evaluate_space_safety(Controller const& ct, Position start, Direction move_dir, 
-                                     int my_len, int my_id, Position my_tail, int w, int h, int space_cap = 60) {
+                                     int /*my_len*/, int my_id, Position my_tail, int w, int h, int space_cap = 60) {
     SpaceEvaluation result;
 
     Position curr = start;
@@ -814,6 +818,152 @@ struct SqueezeWorld {
         return graph_step(ct, p, d, out) ? squeeze::Step::LAND : squeeze::Step::UNKNOWN;
     }
 };
+// ---------------------------------------------------------------------------
+// Macro scaling (macro_scaling.hpp)
+// ---------------------------------------------------------------------------
+// Laid over the general profile only: a map with a hand-tuned profile in
+// map_profiles.hpp plays that profile untouched once identified. Inputs come
+// from the map size and map_db.hpp (never one dragon's vision): the size
+// estimate until the map is identified, then the identified map's exact
+// kelp density and portals.
+static MacroInputs g_macro_in;
+static MacroConfig g_macro_config{};
+static bool g_macro_ready = false;
+static bool g_macro_exact = false;
+static mapstrat::Profile g_macro_profile;
+static bool g_commander_on = false;  // the Macro Commander steers this turn (see macro_commander.hpp)
+
+void apply_macro(mapstrat::Profile& p, MacroConfig const& c) {
+    p.king_space_margin = c.king_tail_buffer;
+    p.split_len_small = std::max(p.split_len_small, c.min_split_length);
+    p.split_len_mid = std::max(p.split_len_mid, c.min_split_length);
+    p.split_len_large = std::max(p.split_len_large, c.min_split_length);
+    p.chamber_airlock = c.chamber_airlock_size;
+    p.voronoi_weight = c.voronoi_weight;
+    p.head_contact_penalty /= std::max(0.05f, c.aggression);
+    p.kamikaze = p.kamikaze && c.enable_kamikaze_torpedoes;
+    if (!c.enable_portal_tactics) {
+        p.portal_locks = false;
+        p.guillotine_bonus = 0.0;
+    }
+}
+
+void macro_turn(int map_w, int map_h) {
+    bool const exact = g_strat.map_known();
+    if (!g_macro_ready || exact != g_macro_exact) {
+        g_macro_in = exact ? known_macro_inputs(*g_strat.known().info) : synced_macro_inputs(map_w, map_h);
+        g_macro_config = compute_continuous_macro(map_w, map_h, g_macro_in.kelp_density, g_macro_in.portal_count);
+        g_macro_ready = true;
+        g_macro_exact = exact;
+    }
+    bool const tuned = &g_strat.base_profile() != &mapstrat::general_profile();
+    g_commander_on = !tuned || kCommanderOnTunedMaps;
+    if (tuned && !kCommanderOnTunedMaps) {
+        g_strat.set_macro_profile(nullptr, false);  // a hand-tuned profile governs
+        return;
+    }
+    g_macro_profile = g_strat.base_profile();
+    if (!tuned) apply_macro(g_macro_profile, g_macro_config);
+    // Commander phases drive King & Hive: crown from r_expand, coil from
+    // r_endgame when leading by m_safe_stall.
+    g_macro_profile.king_from_round = g_macro_genome.r_expand;
+    g_macro_profile.ouroboros_from_round = g_macro_genome.r_endgame;
+    g_macro_profile.ouroboros_margin = g_macro_genome.m_safe_stall;
+    g_strat.set_macro_profile(&g_macro_profile, true);
+}
+
+// Graph steps from start to target (an occupied tile such as an enemy head),
+// searching at most max_d steps; INF_DIST if not found. Dragon bodies block.
+int graph_dist_to(Controller const& ct, Position start, Position target, int max_d, int w, int h) {
+    (void)h;
+    if (start == target) return 0;
+    g_queue.clear();
+    std::fill(g_bfs_visited, g_bfs_visited + MAX_TILES, 0);
+    g_bfs_visited[to_idx(start.x, start.y, w)] = 1;
+    g_queue.push(to_idx(start.x, start.y, w), 0);
+    while (!g_queue.empty()) {
+        int const curr = g_queue.pop_val();
+        int const d = g_queue.pop_dist();
+        if (d >= max_d) continue;
+        Position const cpos(idx_x(curr, w), idx_y(curr, w));
+        for (Direction dir : Direction::get_direction_list()) {
+            Position nxt;
+            if (!distance_step(ct, cpos, dir, nxt)) continue;
+            if (nxt == target) return d + 1;
+            int const nidx = to_idx(nxt.x, nxt.y, w);
+            if (g_bfs_visited[nidx]) continue;
+            Tile const* nt = ct.get_tile(nxt);
+            if (nt && nt->get_dragon()) continue;
+            g_bfs_visited[nidx] = 1;
+            g_queue.push(nidx, d + 1);
+        }
+    }
+    return INF_DIST;
+}
+
+// Graph-aware Voronoi territory: tiles within kVoronoiRadius steps of `from`
+// that it reaches strictly before any enemy head (enemy distances from
+// voronoi_enemy_field()). Kelp blocks; bodies are ignored (they move).
+static int16_t g_vor_enemy[MAX_TILES];
+static int16_t g_vor_me[MAX_TILES];
+static uint32_t g_vor_mark_e[MAX_TILES], g_vor_mark_m[MAX_TILES];
+static uint32_t g_vor_epoch_e = 0, g_vor_epoch_m = 0;
+static int g_vor_q[MAX_TILES];
+
+void voronoi_enemy_field(Controller const& ct, std::vector<Position> const& enemy_heads, int w) {
+    uint32_t const ep = ++g_vor_epoch_e;
+    int qh = 0, qt = 0;
+    for (Position const& e : enemy_heads) {
+        int const i = to_idx(e.x, e.y, w);
+        if (g_vor_mark_e[i] == ep) continue;
+        g_vor_mark_e[i] = ep;
+        g_vor_enemy[i] = 0;
+        g_vor_q[qt++] = i;
+    }
+    while (qh < qt) {
+        int const c = g_vor_q[qh++];
+        if (g_vor_enemy[c] >= 3 * kVoronoiRadius) continue;
+        Position const cp(idx_x(c, w), idx_y(c, w));
+        for (Direction dir : Direction::get_direction_list()) {
+            Position n;
+            if (!distance_step(ct, cp, dir, n)) continue;
+            int const ni = to_idx(n.x, n.y, w);
+            if (g_vor_mark_e[ni] == ep) continue;
+            g_vor_mark_e[ni] = ep;
+            g_vor_enemy[ni] = static_cast<int16_t>(g_vor_enemy[c] + 1);
+            g_vor_q[qt++] = ni;
+        }
+    }
+}
+
+int voronoi_territory(Controller const& ct, Position from, int w) {
+    uint32_t const ep = g_vor_epoch_e;
+    uint32_t const mp = ++g_vor_epoch_m;
+    int qh = 0, qt = 0, owned = 0;
+    int const s = to_idx(from.x, from.y, w);
+    g_vor_mark_m[s] = mp;
+    g_vor_me[s] = 0;
+    g_vor_q[qt++] = s;
+    while (qh < qt) {
+        int const c = g_vor_q[qh++];
+        int const dm = g_vor_me[c];
+        if (g_vor_mark_e[c] == ep && g_vor_enemy[c] <= dm) continue;  // theirs or contested: stop here
+        ++owned;
+        if (dm >= kVoronoiRadius) continue;
+        Position const cp(idx_x(c, w), idx_y(c, w));
+        for (Direction dir : Direction::get_direction_list()) {
+            Position n;
+            if (!distance_step(ct, cp, dir, n)) continue;
+            int const ni = to_idx(n.x, n.y, w);
+            if (g_vor_mark_m[ni] == mp) continue;
+            g_vor_mark_m[ni] = mp;
+            g_vor_me[ni] = static_cast<int16_t>(dm + 1);
+            g_vor_q[qt++] = ni;
+        }
+    }
+    return owned;
+}
+
 } // namespace
 
 int main() {
@@ -836,6 +986,7 @@ int main() {
 
         // Map detection: general profile until one known map matches.
         g_strat.begin_turn(ct, game);
+        macro_turn(map_w, map_h);
         mapstrat::Profile const& P = g_strat.profile();
         if (g_strat.just_identified()) {
             // Full-map knowledge: kelp beyond the vision window. Spawners are
@@ -1082,6 +1233,38 @@ int main() {
         bool const ouroboros = am_king && round >= P.ouroboros_from_round && g_enemy_max_len > 0 &&
             my_len >= g_enemy_max_len + P.ouroboros_margin && my_len >= P.ouroboros_min_len;
 
+        // Macro Commander (macro_commander.hpp): phase, stigmergic role, posture.
+        bool const commander = g_commander_on;
+        Position enemy_king(-1, -1);
+        int enemy_king_parts = 0, enemy_king_id = -1;
+        for (auto const& e : enemies) {
+            if (!e.is_head) continue;
+            int parts = 0;
+            for (auto const& b : enemies) parts += (b.id == e.id);
+            if (parts > enemy_king_parts || (parts == enemy_king_parts && e.id < enemy_king_id)) {
+                enemy_king_parts = parts;
+                enemy_king_id = e.id;
+                enemy_king = e.pos;
+            }
+        }
+        if (enemy_king_parts < 4) enemy_king = Position(-1, -1);  // no long enemy in view
+        int ally_best_len = king_near_len, ally_best_id = king_near_len > 0 ? king_near_id : 1 << 30;
+        if (champ_known && (g_champ.len > ally_best_len || (g_champ.len == ally_best_len && g_champ.id < (ally_best_id & 0x3F)))) {
+            ally_best_len = g_champ.len;
+            ally_best_id = g_champ.id;
+        }
+        bool const cmd_king = macro_is_king(my_len, ally_best_len == king_near_len ? my_id : (my_id & 0x3F), ally_best_len, ally_best_id);
+        int const d_enemy_king = commander && enemy_king.x != -1
+            ? graph_dist_to(ct, head_pos, enemy_king, g_macro_genome.d_intercept, map_w, map_h) : INF_DIST;
+        MacroPosture const mp = macro_posture(round, macro_role(cmd_king, my_len, d_enemy_king),
+                                              cmd_king ? my_len : ally_best_len, g_enemy_max_len);
+        bool const striking = commander && mp.strike && mp.role == DragonRole::INTERCEPTOR && enemy_king.x != -1;
+        if (commander) {
+            std::vector<Position> enemy_heads;
+            for (auto const& e : enemies) if (e.is_head) enemy_heads.push_back(e.pos);
+            voronoi_enemy_field(ct, enemy_heads, map_w);
+        }
+
         Position champ_head(-1, -1);
         if (feeding) {
             // The champion's head is the visible allied head nearest its last report.
@@ -1134,6 +1317,11 @@ int main() {
                     }
                 }
             }
+            // Consolidation: leave pearls the King is (nearly) as close to for the King.
+            if (!ally_is_closer && commander && mp.phase == GamePhase::CONSOLIDATION && !cmd_king && king_near.x != -1 &&
+                torus_dist(king_near.x, king_near.y, p.x, p.y, map_w, map_h) <= my_d + 2) {
+                ally_is_closer = true;
+            }
             if (!ally_is_closer) {
                 my_voronoi_pearls.push_back(p);
             }
@@ -1174,6 +1362,8 @@ int main() {
         int required_split_len = P.split_len_small;
         if (my_units >= 24) required_split_len = P.split_len_large;
         else if (my_units >= 10) required_split_len = P.split_len_mid;
+        if (commander && mp.phase == GamePhase::EXPANSION && mp.role == DragonRole::HARVESTER)
+            required_split_len = std::min(required_split_len, 4);
 
         bool const is_isolated_king = (g_macro.isolated_map_confirmed && round >= 380 && my_id == lowest_friendly_id);
         // Crowding gate: a child born into a pocket already full of our own
@@ -1244,6 +1434,27 @@ int main() {
                 }
             }
         }
+
+        // Commander strike: we do not lead the tiebreak late on, so an
+        // interceptor two straight steps from the enemy King sprints into its
+        // head (both die; the sprint costs one segment).
+        bool struck = false;
+        if (striking && my_len >= 3) {
+            for (Direction d : Direction::get_direction_list()) {
+                Position mid, land;
+                if (!graph_step(ct, head_pos, d, mid) || !graph_step(ct, mid, d, land)) continue;
+                if (!(land == enemy_king)) continue;
+                Tile const* mt = ct.get_tile(mid);
+                if (!mt || mt->get_dragon() || mt->get_edge(d).is_portal()) continue;
+                Tile const* ht = ct.get_tile(head_pos);
+                if (ht && ht->get_edge(d).is_portal()) continue;
+                turn_moves(ct, {d, d});
+                finish_turn(ct);
+                struck = true;
+                break;
+            }
+        }
+        if (struck) continue;
 
         // Endgame feeding: beside the champion's head, die (turn into our own
         // neck) so our pearls drop where it eats them next. Not when an enemy
@@ -1460,7 +1671,7 @@ int main() {
             }
         }
         if (!feeding) {
-            chamber::Decision const cd = chamber::plan(ct, chamber_world);
+            chamber::Decision const cd = chamber::plan(ct, chamber_world, P.chamber_airlock);
             if (cd.kind == chamber::Decision::SPLIT) {
                 turn_split(ct, cd.child);
                 finish_turn(ct);
@@ -1595,7 +1806,8 @@ int main() {
                         moves[i].is_hard_invalid = true;
                         continue;
                     } else {
-                        if (g_strat.may_trade(ct) && my_len <= 3 && (occupant->get_id() >= 4 || round <= 430)) {
+                        bool const strike_king = striking && occupant->get_id() == enemy_king_id;
+                        if (g_strat.may_trade(ct) && (my_len <= 3 || strike_king) && (occupant->get_id() >= 4 || round <= 430 || strike_king)) {
                             moves[i].score = 120000.0;
                             safe_forward_move_count++;
                             continue;
@@ -1724,7 +1936,7 @@ int main() {
                 // Adaptive Volume & Tail-Reachability Loop Theory
                 int final_projected_len = my_len + safety.pearls_inside;
                 if (!safety.has_portal && !safety.can_reach_tail && safety.total_space < 50 && !safety.is_cul_de_sac && !outlives_game && !room_ok) {
-                    int safe_margin = (my_len >= 5) ? (4 + static_cast<int>(g_macro.kelp_density * 10)) : 1;
+                    int safe_margin = (my_len >= 5) ? (4 + static_cast<int>(g_macro_in.kelp_density * 10)) : 1;
                     if (safety.total_space <= final_projected_len + safe_margin) {
                         moves[i].is_hard_invalid = true;
                         continue;
@@ -1790,7 +2002,7 @@ int main() {
             double score = 0.0;
 
             // 1. Space Valuation dynamically scales with Length and Maze Density
-            double dynamic_space_w = g_params.weight_space * (1.0 + 2.5 * g_macro.kelp_density) * (std::max(1.0, my_len / 4.0));
+            double dynamic_space_w = g_params.weight_space * (1.0 + 2.5 * g_macro_in.kelp_density) * (std::max(1.0, my_len / 4.0));
             score += moves[i].flood_space * dynamic_space_w;
 
             if (moves[i].open_exits <= 1 && !moves[i].enters_portal && !moves[i].pit_harvest) {
@@ -1803,7 +2015,29 @@ int main() {
             } else if (moves[i].on_spawning_pearl) {
                 score += 15000.0;
             } else if (moves[i].dist_to_pearl < INF_DIST) {
-                score += (25.0 - std::min(moves[i].dist_to_pearl, 25)) * 420.0 * P.pearl_pull;
+                score += (25.0 - std::min(moves[i].dist_to_pearl, 25)) * 420.0 * P.pearl_pull * P.voronoi_weight;
+            }
+
+            // 3a. Macro Commander utility (macro_commander.hpp)
+            if (commander) {
+                if (mp.role == DragonRole::KING) {
+                    for (auto const& e : enemies) {
+                        if (e.is_head && torus_dist(nxt.x, nxt.y, e.pos.x, e.pos.y, map_w, map_h) <= 2)
+                            score -= g_macro_genome.w_king_avoidance;
+                    }
+                } else if (mp.role == DragonRole::INTERCEPTOR && enemy_king.x != -1) {
+                    int const d = torus_dist(nxt.x, nxt.y, enemy_king.x, enemy_king.y, map_w, map_h);
+                    score += g_macro_genome.w_interceptor_pull * kInterceptorPullUnit * (mp.strike ? 3.0 : 1.0) /
+                             std::max(1, d);
+                } else if (mp.role == DragonRole::HARVESTER) {
+                    if (g_macro.pearl_countdown[to_idx(nxt.x, nxt.y, map_w)] == 1)
+                        score += g_macro_genome.w_pearl_predict * kPearlPredictUnit;
+                    if (mp.stall && king_near.x != -1) {  // screen the coiling King
+                        int const d = torus_dist(nxt.x, nxt.y, king_near.x, king_near.y, map_w, map_h);
+                        score -= std::abs(d - kScreenRing) * kScreenPull;
+                    }
+                }
+                score += g_macro_genome.w_voronoi * voronoi_territory(ct, nxt, map_w);
             }
 
             // 3. High-Value Kamikaze Threat Chasing
@@ -1835,7 +2069,7 @@ int main() {
                     score += 50000.0;
                 } else if (my_voronoi_pearls.empty()) {
                     // Macro incentive: Portal is our fastest transport to untouched pearl grounds!
-                    score += (28000.0 + (g_macro.kelp_density * 8000.0)) * P.portal_pull;
+                    score += (28000.0 + (g_macro_in.kelp_density * 8000.0)) * P.portal_pull;
                 } else {
                     score += 15000.0 * P.portal_pull;
                 }

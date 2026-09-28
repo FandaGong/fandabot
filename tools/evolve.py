@@ -57,10 +57,15 @@ def discover(bot):
         for _, typ, name, val in FIELD.findall(open(params).read()):
             if re.search(rf"g_params\.{name}\b", main):
                 knobs.append(("params.hpp", name, typ, float(val)))
+    # Profile fields main.cpp's macro overlay (apply_macro) assigns outright are
+    # replaced every turn, so tuning their defaults changes nothing.
+    shadowed = set(re.findall(r"\bp\.([a-z_0-9]+)\s*=\s*c\.", main))
     ms = open(os.path.join(bot, "map_strategy.hpp")).read()
     block = re.search(r"struct Profile \{(.*?)\n\};", ms, re.S)
     if block:
         for _, typ, name, val in FIELD.findall(block.group(1)):
+            if name in shadowed:
+                continue
             if len(re.findall(rf"\b{name}\b", src)) > 1:  # read somewhere besides its definition
                 knobs.append(("map_strategy.hpp", name, typ, float(val)))
     out = []
@@ -101,6 +106,50 @@ def apply(bot, knobs, genome):
             fh.write(text)
 
 
+def propose(knobs, evaluated, key="fitness"):
+    """Next genome: mutate the best, or tournament + BLX-alpha crossover among the best
+    (higher `key` is better), then Gaussian-mutate 2-4 knobs. Mutation shrinks per generation."""
+    base = {k[1]: k[3] for k in knobs}
+    ev = sorted((e for e in evaluated if not e.get("failed_validation")), key=lambda e: -e[key])
+    gen = len(ev) // POP
+    sigma = max(0.25, 1.0 - 0.1 * gen)
+    if len(ev) < 2 or random.random() < 0.3:
+        parent = ev[0]["genome"] if ev and ev[0][key] > 0 else base
+        child = dict(parent)
+    else:
+        top = ev[:max(2, min(len(ev), POP))]
+        pa, pb = (max(random.sample(top, min(3, len(top))), key=lambda e: e[key])["genome"] for _ in range(2))
+        child = {}
+        for _, name, _, _, lo, hi in knobs:
+            a, b = pa.get(name, base[name]), pb.get(name, base[name])
+            d = abs(a - b)
+            child[name] = min(hi, max(lo, random.uniform(min(a, b) - 0.15 * d, max(a, b) + 0.15 * d)))
+    for _, name, typ, _, lo, hi in random.sample(knobs, k=min(len(knobs), random.randint(2, 4))):
+        v = child.get(name, base[name]) + random.gauss(0, sigma * (hi - lo) / 6)
+        child[name] = min(hi, max(lo, v))
+    return {k: (round(v) if next(kk[2] for kk in knobs if kk[1] == k) == "int" else round(v, 4))
+            for k, v in child.items()}
+
+
+def score_local(cand, ref, seeds, jobs):
+    """Play bot dir cand vs bot dir ref on every map in maps/, both sides: list of +1/0/-1."""
+    maps = sorted(glob.glob(os.path.join(ROOT, "maps", "*.map")))
+    for b in (cand, ref):
+        subprocess.run(["unswbc", "run", "--no-replay", maps[0], b, b], cwd=ROOT, capture_output=True, timeout=600)
+
+    def play(t):
+        mp, seed, cand_is_a = t
+        bots = [cand, ref] if cand_is_a else [ref, cand]
+        r = subprocess.run(["unswbc", "run", "--no-replay", "--seed", str(seed), mp, *bots],
+                           cwd=ROOT, capture_output=True, text=True, timeout=900)
+        w = re.search(r"team (A|B) wins", r.stdout + r.stderr)
+        return 0 if not w else (1 if (w.group(1) == "A") == cand_is_a else -1)
+
+    tasks = [(m, s, side) for m in maps for s in seeds for side in (True, False)]
+    with ThreadPoolExecutor(jobs) as ex:
+        return list(ex.map(play, tasks))
+
+
 class Evolver:
     def __init__(self, log=print, jobs=None):
         self.log = log
@@ -132,51 +181,15 @@ class Evolver:
                  + ", ".join(k[1] for k in knobs))
 
     def _next_genome(self):
-        knobs = self.st["knobs"]
-        base = {k[1]: k[3] for k in knobs}
-        ev = sorted((e for e in self.st["evaluated"] if not e.get("failed_validation")), key=lambda e: -e["fitness"])
-        gen = len(ev) // POP
-        sigma = max(0.25, 1.0 - 0.1 * gen)
-        if len(ev) < 2 or random.random() < 0.3:
-            parent = ev[0]["genome"] if ev and ev[0]["fitness"] > 0 else base
-            child = dict(parent)
-        else:  # tournament + BLX-alpha crossover among the best
-            top = ev[:max(2, min(len(ev), POP))]
-            pa, pb = (max(random.sample(top, min(3, len(top))), key=lambda e: e["fitness"])["genome"]
-                      for _ in range(2))
-            child = {}
-            for _, name, _, _, lo, hi in knobs:
-                a, b = pa.get(name, base[name]), pb.get(name, base[name])
-                d = abs(a - b)
-                child[name] = min(hi, max(lo, random.uniform(min(a, b) - 0.15 * d, max(a, b) + 0.15 * d)))
-        for _, name, typ, _, lo, hi in random.sample(knobs, k=min(len(knobs), random.randint(2, 4))):
-            v = child.get(name, base[name]) + random.gauss(0, sigma * (hi - lo) / 6)
-            child[name] = min(hi, max(lo, v))
-        return {k: (round(v) if next(kk[2] for kk in knobs if kk[1] == k) == "int" else round(v, 4))
-                for k, v in child.items()}
+        return propose(self.st["knobs"], self.st["evaluated"])
 
     def _score(self, knobs, genome, seeds):
         """Play genome vs the reference (current bot) on every map, both sides. Returns results."""
         cand = os.path.join(WORK, "candidate")
-        ref = os.path.join(WORK, "reference")
         shutil.rmtree(cand, ignore_errors=True)
         shutil.copytree(BOT, cand, ignore=JUNK)
         apply(cand, knobs, genome)
-        maps = sorted(glob.glob(os.path.join(ROOT, "maps", "*.map")))
-        for b in (cand, ref):
-            subprocess.run(["unswbc", "run", "--no-replay", maps[0], b, b], cwd=ROOT, capture_output=True, timeout=600)
-
-        def play(t):
-            mp, seed, cand_is_a = t
-            bots = [cand, ref] if cand_is_a else [ref, cand]
-            r = subprocess.run(["unswbc", "run", "--no-replay", "--seed", str(seed), mp, *bots],
-                               cwd=ROOT, capture_output=True, text=True, timeout=900)
-            w = re.search(r"team (A|B) wins", r.stdout + r.stderr)
-            return 0 if not w else (1 if (w.group(1) == "A") == cand_is_a else -1)
-
-        tasks = [(m, s, side) for m in maps for s in seeds for side in (True, False)]
-        with ThreadPoolExecutor(self.jobs) as ex:
-            return list(ex.map(play, tasks))
+        return score_local(cand, os.path.join(WORK, "reference"), seeds, self.jobs)
 
     def step(self):
         """Evaluate one new candidate (~35 s on 12 cores). Returns its fitness."""

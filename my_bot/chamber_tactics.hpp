@@ -181,10 +181,11 @@ inline int free_room(Controller const& ct, Chamber const& c, Position from) {
 }
 
 template <class World>
-Decision airlock(Controller const& ct, World const& world, Chamber const& c, Position bottleneck, int inside, int len) {
+Decision airlock(Controller const& ct, World const& world, Chamber const& c, Position bottleneck, int inside, int len,
+                 int spare) {
     Decision r;
     Position const head = c.tiles[0];
-    bool const fits = c.n > len + c.pearls;
+    bool const fits = c.n >= len + c.pearls + spare;
 
     int empty = 0;
     for (int i = 0; i < c.n; ++i) empty += is_free(ct, c.tiles[i]);
@@ -199,8 +200,8 @@ Decision airlock(Controller const& ct, World const& world, Chamber const& c, Pos
     }
     if (best_room < 0) return r;  // no free step: the general evasion split handles it
 
-    // Not trapped when the whole dragon (plus the pearls it eats) fits with a
-    // tile to spare: the tail clears the bottleneck before the head needs it.
+    // Not trapped when the whole dragon (plus the pearls it eats) fits with
+    // `spare` tiles to spare (the airlock size, macro_scaling.hpp): the tail clears the bottleneck before the head needs it.
     // Circle (pearls first) until it has: the general space checks see a
     // small region and a cut-off tail here and shed the head instead.
     if (fits) {
@@ -209,7 +210,7 @@ Decision airlock(Controller const& ct, World const& world, Chamber const& c, Pos
     }
 
     // Keep circling while the step still leaves the head a free tile beside it.
-    if (empty >= 2 && best_room >= 2) {
+    if (empty >= 1 + spare && best_room >= 1 + spare) {
         r.kind = Decision::MOVE;
         return r;
     }
@@ -256,8 +257,10 @@ Decision harpoon(Controller const& ct, World const& world, Chamber const& c, Pos
 }
 
 // Chamber tactics for this turn. NONE means leave it to the general logic.
+// airlock_size: free tiles a looping dragon keeps ahead of its tail (1 = the
+// original behaviour).
 template <class World>
-Decision plan(Controller const& ct, World const& world) {
+Decision plan(Controller const& ct, World const& world, int airlock_size = 1) {
     Decision none;
     int const len = ct.get_length();
     if (len < 4) return none;
@@ -276,7 +279,7 @@ Decision plan(Controller const& ct, World const& world) {
         if (analyze_chamber(ct, world, body[0], body[i], pearls, &c) > CHAMBER_MAX) return none;
         if (c.contains(body[i + 1])) continue;
         if (i == 1 && c.linear()) return harpoon(ct, world, c, body[1], len);
-        if (c.looped()) return c.visible ? airlock(ct, world, c, body[i], i, len) : none;
+        if (c.looped()) return c.visible ? airlock(ct, world, c, body[i], i, len, airlock_size) : none;
     }
     return none;
 }

@@ -245,7 +245,7 @@ inline State state_of(Model const& m, Position const* body, int traced, int len)
 
 // Steps for this body to get its head out through the door (-1: no proof).
 inline int escape(Model const& m, detail::State const& s, uint32_t extra_block = 0) {
-    detail::Search search{m, extra_block};
+    detail::Search search{m, extra_block, 0, {}};
     return search.run(s);
 }
 
@@ -391,7 +391,7 @@ Decision plan(Controller const& ct, World const& world, Position const* body, in
         t.body[0] = int8_t(j);
         if (detail::grows(m, j, 0) && t.len < 39) t.len++;
         t.step = 1;
-        detail::Search search{m, 0};
+        detail::Search search{m, 0, 0, {}};
         int const live = j == m.n ? 99 : search.survive(t, 24);
         if (live > best_live) { best_live = live; best_d = d; }
     }

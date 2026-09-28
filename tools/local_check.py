@@ -25,8 +25,15 @@ from replay_digest import behaviour_fp, digest  # noqa: E402
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def play(bot, opp, mp, seed, out, sandbox):
-    path = os.path.join(out, f"{os.path.basename(bot.rstrip('/'))}-{os.path.splitext(os.path.basename(mp))[0]}-{seed}.replay")
+def replay_name(tag, bot, opp, mp, seed):
+    """Unique per run even when bot folders share a name (e.g. two my_bot dirs):
+    the NEW/OLD tag leads, e.g. old_my_bot_vs_my_bot_trophy_3.replay."""
+    name = lambda b: os.path.basename(os.path.normpath(b))
+    return f"{tag.lower()}_{name(bot)}_vs_{name(opp)}_{os.path.splitext(os.path.basename(mp))[0]}_{seed}.replay"
+
+
+def play(tag, bot, opp, mp, seed, out, sandbox):
+    path = os.path.join(out, replay_name(tag, bot, opp, mp, seed))
     cmd = ["unswbc", "run", mp, bot, opp, "-o", path, "--seed", str(seed), "--no-logs", "--no-draw"]
     if sandbox:
         cmd.append("--sandbox")
@@ -68,7 +75,7 @@ def main():
         subprocess.run(["unswbc", "run", "--no-replay", maps[0], b, b], cwd=ROOT, capture_output=True, timeout=600)
     tasks = [(lab, b, m, a.seed + k) for m in maps for k in range(a.n) for lab, b in bots]
     with ThreadPoolExecutor(a.j) as ex:
-        results = list(ex.map(lambda t: (t, play(t[1], a.opp, t[2], t[3], out, a.sandbox)), tasks))
+        results = list(ex.map(lambda t: (t, play(t[0], t[1], a.opp, t[2], t[3], out, a.sandbox)), tasks))
     print(f"opponent: {os.path.relpath(a.opp, ROOT)}   replays: {os.path.relpath(out, ROOT)} (my bot is team A)")
     fps = {(lab, m, seed): behaviour_fp(path) for (lab, _, m, seed), (path, _) in results if os.path.exists(path)}
     for (lab, b, m, seed), (path, text) in results:
