@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <vector>
 
 namespace chamber {
 
@@ -272,16 +273,19 @@ Decision airlock(Controller const& ct, World const& world, Chamber const& c, Pos
 // The harpoon's child is born with its head on our tail tile, facing away
 // from us: can it step off onto a free tile that is not a one-wide dead end
 // holding fewer than min_pit_pearls? body[0..n) are our segments, tail last
-// (a segment of ours not in it has moved off and counts as free).
+// (a segment of ours not in it has moved off and counts as free), unless
+// it is among body[0..held): a split child stays where it was.
 template <class World>
-bool tail_can_leave(Controller const& ct, World const& world, Position const* body, int n, int min_pit_pearls) {
+bool tail_can_leave(Controller const& ct, World const& world, Position const* body, int n, int min_pit_pearls,
+                    int held = 0) {
     Position const tail = body[n - 1];
+    int const blocked = std::max(n, held);
     for (Direction d : Direction::get_direction_list()) {
         Position x;
         int const st = step(world, tail, d, x);
         if (st < 0) continue;
         if (st == 0) return true;  // an unknown portal exit: may be open
-        if (std::find(body, body + n, x) != body + n) continue;
+        if (std::find(body, body + blocked, x) != body + blocked) continue;
         Tile const* t = ct.get_tile(x);
         DragonPart const* part = t ? t->get_dragon() : nullptr;
         if (part && part->get_id() != ct.get_id()) continue;
@@ -294,9 +298,15 @@ bool tail_can_leave(Controller const& ct, World const& world, Position const* bo
     return false;
 }
 
+// full/full_n: our whole body when known beyond sight (from our trail), else
+// full_n is 0 and body/nb (what we traced) is all we know.
 template <class World>
 Decision harpoon(Controller const& ct, World const& world, Chamber const& c, Position const* body, int nb, int len,
-                 int min_pit_pearls) {
+                 int min_pit_pearls, Position const* full = nullptr, int full_n = 0) {
+    if (full && full_n >= len) {
+        body = full;
+        nb = len;
+    }
     Decision r;
     Position const head = c.tiles[0];
     Position const neck = body[1];
@@ -321,21 +331,43 @@ Decision harpoon(Controller const& ct, World const& world, Chamber const& c, Pos
     bool keep_tail_out = false;
     if (c.pearls > 0 && !blocked && nb == len && len >= 4 && ct.can_split(len - 2) &&
         tail_can_leave(ct, world, body, len, min_pit_pearls)) {
-        Position next[CHAMBER_MAX + 3];
+        std::vector<Position> next(static_cast<std::size_t>(len) + 1);
         Position const np = ahead;
         bool const eats = world.pearl(np);
         int const n = eats ? len + 1 : len;  // eating keeps the tail where it is
         next[0] = np;
         for (int i = 1; i < n; ++i) next[i] = body[i - 1];
-        keep_tail_out = !tail_can_leave(ct, world, next, n, min_pit_pearls);
+        keep_tail_out = !tail_can_leave(ct, world, next.data(), n, min_pit_pearls);
     }
     if (c.pearls > 0 && !blocked && !keep_tail_out) {
         r.kind = Decision::MOVE;
         return r;
     }
-    if (!ct.can_split(len - 2)) return r;
+    // The split. The child is the rear part, its head on our tail facing
+    // away from us: where two dead ends face each other along one line
+    // (Prisoners Dilemma's x=14 column, Slithery's x=8) a long body reaches
+    // from one into the other, the child is born in the far one facing its
+    // end, walks in, harpoons back, and the lineage holds both all game (248
+    // harpoons in one PD game). So the big split waits until our tail has a
+    // way out: until then shed the tail end, 2 at a time (a piece born in
+    // the open lives, one born in the far dead end is the price), until the
+    // whole body is in sight and its tail stands clear.
+    int child = len - 2;
+    if (nb < len) {
+        child = 2;  // tail out of sight: shed it
+    } else if (!tail_can_leave(ct, world, body, len, min_pit_pearls)) {
+        child = 2;
+        for (int k = 2; k <= len - 4; ++k) {
+            if (tail_can_leave(ct, world, body, len - k, min_pit_pearls, len)) {
+                child = k;  // the smallest rear part whose removal clears our tail
+                break;
+            }
+        }
+    }
+    if (len - child < 2 || !ct.can_split(child)) child = len - 2;
+    if (!ct.can_split(child)) return r;
     r.kind = Decision::SPLIT;
-    r.child = len - 2;
+    r.child = child;
     return r;
 }
 
@@ -344,7 +376,8 @@ Decision harpoon(Controller const& ct, World const& world, Chamber const& c, Pos
 // original behaviour). min_pit_pearls: a dead end the harpoon's child may be
 // born facing (see tail_can_leave).
 template <class World>
-Decision plan(Controller const& ct, World const& world, int airlock_size = 1, int min_pit_pearls = 3) {
+Decision plan(Controller const& ct, World const& world, int airlock_size = 1, int min_pit_pearls = 3,
+              Position const* full = nullptr, int full_n = 0) {
     Decision none;
     int const len = ct.get_length();
     if (len < 4) return none;
@@ -362,7 +395,7 @@ Decision plan(Controller const& ct, World const& world, int airlock_size = 1, in
         int pearls = 0;
         if (analyze_chamber(ct, world, body[0], body[i], pearls, &c) > CHAMBER_MAX) return none;
         if (c.contains(body[i + 1])) continue;
-        if (i == 1 && c.linear()) return harpoon(ct, world, c, body, nb, len, min_pit_pearls);
+        if (i == 1 && c.linear()) return harpoon(ct, world, c, body, nb, len, min_pit_pearls, full, full_n);
         if (c.looped()) return c.visible ? airlock(ct, world, c, body[i], i, len, airlock_size) : none;
     }
     return none;
