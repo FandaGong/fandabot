@@ -733,12 +733,15 @@ struct ChamberWorld {
 // the parent stands still: it needs a step off our body onto a free tile (or
 // one a tail is about to leave). 499 children in 30 self-play games were born
 // with none and died on their first move, 437 of them the big L-2 piece.
-// Only a dragon with a higher id than ours moves between our split and the
-// child's first move: a lower id's tail stays put (the harpoon's 2-long tip,
-// stuck at the dead end, is the parent: its tail never leaves).
-// min_pit_pearls >= 0: a step into a one-wide dead end holding fewer pearls
-// is no exit either (a child sent down a bare tunnel dies at its end).
-bool split_child_has_exit(Controller const& ct, Position const* body, int traced, int len, int min_pit_pearls = -1) {
+// growth_pit_pearls >= 0 (growth splits only; the emergency splits keep the
+// rules above):
+//   * only a dragon with a higher id than ours moves between our split and
+//     the child's first move, so a lower id's tail stays put (the harpoon's
+//     2-long tip, stuck at the dead end, is the parent: its tail never leaves);
+//   * a step into a one-wide dead end holding fewer pearls is no exit either
+//     (a child sent down a bare tunnel dies at its end).
+bool split_child_has_exit(Controller const& ct, Position const* body, int traced, int len, int growth_pit_pearls = -1) {
+    bool const growth = growth_pit_pearls >= 0;
     if (len < 2 || traced < len) return true;  // tail out of sight: can't tell
     Position const tail = body[len - 1];
     Tile const* tt = ct.get_tile(tail);
@@ -749,12 +752,12 @@ bool split_child_has_exit(Controller const& ct, Position const* body, int traced
         if (std::find(body, body + len, x) != body + len) continue;
         Tile const* xt = ct.get_tile(x);
         DragonPart const* xp = xt ? xt->get_dragon() : nullptr;
-        if (xp && !(xp->get_id() > ct.get_id() && is_tail_part(ct, x))) continue;
-        if (min_pit_pearls >= 0 && !(xt && xt->get_edge(d).is_portal())) {
+        if (xp && !((!growth || xp->get_id() > ct.get_id()) && is_tail_part(ct, x))) continue;
+        if (growth && !(xt && xt->get_edge(d).is_portal())) {
             chamber::Chamber c;
             int pearls = 0;
             if (chamber::analyze_chamber(ct, ChamberWorld{ct}, x, tail, pearls, &c) <= chamber::CHAMBER_MAX &&
-                c.linear() && pearls < min_pit_pearls)
+                c.linear() && pearls < growth_pit_pearls)
                 continue;
         }
         return true;
