@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Plays bot X against bot Y on every map, from both sides, and tabulates results.
 
-    python3 tools/eval_maps.py my_bot path/to/baseline [-n GAMES_PER_SIDE] [-m map1,map2] [-j JOBS] [--seed S]
+    python3 tools/eval_maps.py my_bot path/to/baseline [-n GAMES_PER_SIDE] [-m map1,map2] [-j JOBS] [--seed S] [--maps-dir DIR]
 
 With --seed, game k on a map uses seed S+k for BOTH sides, so each pair is an exact mirror.
 """
@@ -14,10 +14,11 @@ p.add_argument("-n", type=int, default=2)
 p.add_argument("-m", default="")
 p.add_argument("-j", type=int, default=max(1, (os.cpu_count() or 2) - 1))
 p.add_argument("--seed", type=int, help="seed game k with S+k on both sides (mirror pairs)")
+p.add_argument("--maps-dir", help="play these .map files instead of maps/ (e.g. pearl-timing variants)")
 a = p.parse_args()
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-maps = sorted(glob.glob(os.path.join(root, "maps", "*.map")))
+maps = sorted(glob.glob(os.path.join(a.maps_dir or os.path.join(root, "maps"), "*.map")))
 if a.m:
     want = set(a.m.split(","))
     maps = [m for m in maps if os.path.splitext(os.path.basename(m))[0] in want]

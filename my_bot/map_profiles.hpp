@@ -9,6 +9,16 @@
 // and a non-kamikaze variant of it, from both sides, with several games per
 // candidate (tools/eval_maps.py for the final check). The comments record
 // what the map looks like and which choices measurably mattered.
+//
+// Ladder rebalance: maps now come in variants with the same kelp and portals
+// but different pearl timings, and pearl layouts may change. Where a comment
+// below describes spawners or fountains, it describes the original map file,
+// not what the bot will meet: the bot identifies maps by layout only and
+// learns pearls in play (map_strategy.hpp), so pearl-driven settings
+// (fountain_harvest, pit harvesting) act on what it actually sees. Settings
+// kept per map are the layout-driven ones (portals, pens, lanes, King).
+// tools/pearl_variants.py writes such variants for testing
+// (tools/eval_maps.py --maps-dir).
 
 #include "map_strategy.hpp"
 
@@ -101,27 +111,6 @@ inline Profile default_map() {
     return p;
 }
 
-// Big Empty (64x64): open board with uniformly sparse spawners (1-750
-// rounds). The planner sends heads to unexplored or due tiles; the engine's
-// lane/spawner pulls only get in the way.
-inline Profile big_empty() {
-    Profile p = known_base("big-empty-sweep");
-    fountain_harvest(p);
-    soft_pulls(p);
-    // Opp holds 60 units by r100 and eats 2x pearls with 98% coverage; match
-    // their swarm rate instead of capping at 30.
-    p.max_units = 56;
-    p.split_len_mid = 5;
-    p.split_len_large = 6;
-    // Lost longest 35 vs 38 with 989 total vs 376: stop splitting earlier so the
-    // surviving swarm converts pearls into length.
-    p.split_until_round = 340;
-    // King & Hive lost here (3/10 vs 6/10 on the same seeds): the open board
-    // rewards the swarm's coverage over a non-splitting King.
-    p.king = false;
-    return p;
-}
-
 // Devil (32x16): three dragons each. Single-width kelp corridors with
 // every-round fountains at their ends and a fountain block in the centre;
 // both halves are mirror images, so stay on ours.
@@ -161,34 +150,6 @@ inline Profile schooltime() {
     return p;
 }
 
-// Stronghold (48x24): each team starts in a sealed pen whose only exit is a
-// portal. Beside the pen runs a one-wide dead-end corridor of fountains
-// (respawn every round): take the portal, harvest the corridor, split out.
-// The general bot never leaves the pen (-12/12).
-inline Profile stronghold() {
-    Profile p = known_base("stronghold-pit");
-    fountain_harvest(p);
-    own_side(p);
-    // The pen's only exit is a portal: portal-aware distances pulled dragons
-    // at it (3/6 vs 5/6). Trauma matches, so the shared pen profile holds.
-    p.portal_distances = false;
-    return p;
-}
-
-// Trauma (48x24): stronghold's pens and fountain corridor with a different
-// maze in the middle and two more portals.
-inline Profile trauma() {
-    Profile p = known_base("trauma-pit");
-    fountain_harvest(p);
-    own_side(p);
-    // As Stronghold (2/6 vs 6/6 with the old step).
-    p.portal_distances = false;
-    // Sparing a boxed ally in the one-wide trees sends the mover somewhere
-    // worse: 4/16 with the ally-cut penalty vs 8/16 without.
-    p.ally_cut_penalty = 0;
-    return p;
-}
-
 // Trophy (25x25): two dragons each, mirrored left/right. The contested cup
 // in the middle respawns every 5-30 rounds and connects to the bottom edge
 // through a portal; each side also has a private crescent of spawners.
@@ -201,17 +162,18 @@ inline Profile trophy() {
     return p;
 }
 
-// Autarky (54x18) and Prisoners Dilemma (32x16): were on the general profile
-// (blind opening, no head-contact avoidance) and lost/died to walls at the edges.
-inline Profile autarky() {
-    Profile p = known_base("autarky-own-half");
-    strong_planner(p);
-    own_side(p);
-    // Opp barely fights here and wins on longest dragon (59 vs our 10 with an
-    // avg-4 swarm): stop splitting so the starting dragons keep growing.
-    p.max_units = 6;
-    // King & Hive: 5/10 vs 10/10 without it; with max_units 6 every dragon
-    // already grows, and a King that never sheds gets rammed.
+// Big Empty (64x64): an open board, so the swarm's size decides the total-
+// length tiebreak (longest dragons tie ~36; lost 462 vs 968 total with half
+// the dragons on the general caps). Only the swarm settings are kept: the
+// old profile's pearl-driven parts (fountain harvest, soft pulls) lost to the
+// general settings on pearl-timing variants.
+inline Profile big_empty() {
+    Profile p = general_profile();
+    p.name = "big-empty-swarm";
+    p.max_units = 56;
+    p.split_len_mid = 5;
+    p.split_len_large = 6;
+    p.split_until_round = 340;
     p.king = false;
     return p;
 }
@@ -228,16 +190,14 @@ inline Profile slithery_fight() {
     return p;
 }
 
-inline Profile prisoners_dilemma() {
-    Profile p = known_base("prisoners-dilemma");
-    strong_planner(p);
-    // The anchor pendulum farms its lane by shedding its head at the kelp;
-    // a never-split King would stop it.
-    p.king = false;
-    return p;
-}
-
 }  // namespace profiles
+
+// Stronghold, Trauma, Autarky and Prisoners Dilemma have no profile any more
+// (Big Empty keeps only its swarm settings): theirs were tuned to the original pearl layouts, and on
+// pearl-timing variants (tools/pearl_variants.py) plus the original maps the
+// general settings beat them (32 games each, general first): Autarky 20-4,
+// Stronghold 22-10, Prisoners Dilemma 21-11, Big Empty 20-12, Trauma 19-13.
+// They are still identified (layout knowledge, on_map() rules still apply).
 
 inline Profile const* profile_for(char const* key) {
     struct Entry { char const* key; Profile (*make)(); };
@@ -246,15 +206,11 @@ inline Profile const* profile_for(char const* key) {
         {"colosseum", profiles::colosseum},
         {"default_small", profiles::default_small},
         {"default", profiles::default_map},
-        {"big_empty", profiles::big_empty},
         {"devil", profiles::devil},
         {"queen_of_spades", profiles::queen_of_spades},
         {"schooltime", profiles::schooltime},
-        {"stronghold", profiles::stronghold},
-        {"trauma", profiles::trauma},
         {"trophy", profiles::trophy},
-        {"autarky", profiles::autarky},
-        {"prisoners_dilemma", profiles::prisoners_dilemma},
+        {"big_empty", profiles::big_empty},
         {"slithery_fight", profiles::slithery_fight},
     };
     constexpr std::size_t n = sizeof(table) / sizeof(table[0]);

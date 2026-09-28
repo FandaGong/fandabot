@@ -184,9 +184,7 @@ template <class World>
 Decision airlock(Controller const& ct, World const& world, Chamber const& c, Position bottleneck, int inside, int len) {
     Decision r;
     Position const head = c.tiles[0];
-    // Not trapped when the whole dragon (plus the pearls it eats) fits with a
-    // tile to spare: the tail clears the bottleneck before the head needs it.
-    if (c.n > len + c.pearls) return r;
+    bool const fits = c.n > len + c.pearls;
 
     int empty = 0;
     for (int i = 0; i < c.n; ++i) empty += is_free(ct, c.tiles[i]);
@@ -200,6 +198,15 @@ Decision airlock(Controller const& ct, World const& world, Chamber const& c, Pos
         if (room > best_room) { best_room = room; r.dir = d; }
     }
     if (best_room < 0) return r;  // no free step: the general evasion split handles it
+
+    // Not trapped when the whole dragon (plus the pearls it eats) fits with a
+    // tile to spare: the tail clears the bottleneck before the head needs it.
+    // Circle (pearls first) until it has: the general space checks see a
+    // small region and a cut-off tail here and shed the head instead.
+    if (fits) {
+        r.kind = Decision::MOVE;
+        return r;
+    }
 
     // Keep circling while the step still leaves the head a free tile beside it.
     if (empty >= 2 && best_room >= 2) {
@@ -289,6 +296,24 @@ bool harpoon_entry_ok(Controller const& ct, World const& world, Position head, P
         if (t && t->get_dragon()) return false;
     }
     return true;
+}
+
+// The head stands in a small pocket: some tile near it (the door) cuts it off
+// from the rest of the map in a region of at most CHAMBER_MAX tiles.
+template <class World>
+bool in_pocket(Controller const& ct, World const& world, Position head) {
+    // Radius 7: the far corner of a CHAMBER_MAX-tile room is 6 from its door.
+    for (int dy = -7; dy <= 7; ++dy) {
+        for (int dx = -7 + std::abs(dy); dx <= 7 - std::abs(dy); ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            Position door = head;
+            for (int k = 0; k < std::abs(dx); ++k) door = door.add_dir(dx > 0 ? Direction::EAST : Direction::WEST);
+            for (int k = 0; k < std::abs(dy); ++k) door = door.add_dir(dy > 0 ? Direction::SOUTH : Direction::NORTH);
+            int pearls = 0;
+            if (analyze_chamber(ct, world, head, door, pearls) <= CHAMBER_MAX) return true;
+        }
+    }
+    return false;
 }
 
 } // namespace chamber
