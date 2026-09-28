@@ -116,7 +116,10 @@ struct Profile {
     // worker that splits, harvests pockets and keeps clear of the King.
     bool king = true;
     int king_from_round = 100;           // crown + beacon from here (endgame champion from 380 regardless)
-    int king_min_len = 8;                // shorter dragons are never crowned
+    // Shorter dragons are never crowned. At most split_len_mid: workers split
+    // at that length, so at 8 almost no dragon ever got long enough and there
+    // was no King (longest 5-10 from r200 to r400 on half the maps).
+    int king_min_len = 6;
     int king_space_margin = 8;           // King enters no region smaller than its length + this
     double king_eject_child_frac = 1.0;  // doomed King's split: child = frac * length (>= 1 means length - 2)
     double king_repel = 6000.0;          // worker penalty for ending within 2 of the King's head or path
