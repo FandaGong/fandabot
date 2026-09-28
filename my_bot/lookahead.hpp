@@ -125,6 +125,7 @@ struct Search {
     std::vector<uint8_t> pearl; // tiles with a pearl (now or remembered)
     std::vector<int16_t> pearl_at;  // round offset a pearl appears (spawn due), FAR if none
     std::vector<int16_t> enemy_t;   // steps an enemy head needs (from its last sighting, aged)
+    std::vector<uint8_t> ally_next; // tiles an allied head (in sight) may step onto next round
     std::vector<int16_t> dist;      // scratch for the territory BFS
     std::vector<int> queue;
     std::vector<int> seg;           // our segments, ring buffer, head at seg[head_i]
@@ -143,6 +144,7 @@ struct Search {
         pearl.assign(n, 0);
         pearl_at.assign(n, FAR);
         enemy_t.assign(n, FAR);
+        ally_next.assign(n, 0);
         dist.assign(n, FAR);
     }
     int idx(Position p) const { return p.y * w + p.x; }
@@ -220,8 +222,13 @@ struct Search {
                 continue;
             }
             if (!free_tile(n)) continue;
-            moved = true;
             int const tt = t + 1;
+            // From our second step on, a tile beside an allied head may be
+            // taken: it moves before we come back to it. Allies boxing each
+            // other in was a third of our deaths (4 games), most of it a step
+            // whose only way on was a tile a teammate took first.
+            if (tt >= 2 && ally_next[n]) continue;
+            moved = true;
             double pen = 0;
             if (!cfg.hunter && enemy_t[n] <= tt) pen = cfg.w_contact * (tt == 1 ? 1.0 : 0.5);  // it may be there first
             bool const eats = pearl[n] || pearl_at[n] <= tt;
@@ -294,6 +301,15 @@ Result search(Controller const& ct, World const& world, int w, int h, Position c
         }
     }
     for (Position const& p : pearls) s.pearl[s.idx(p)] = 1;
+    for (auto const& tile : ct.get_tiles()) {
+        DragonPart const* part = tile.get_dragon();
+        if (!part || !part->is_head() || part->get_id() == ct.get_id() || part->get_team() != ct.get_team()) continue;
+        int const a = s.idx(tile.get_position());
+        for (int dir = 0; dir < 4; ++dir) {
+            int const v = s.step(a, dir);
+            if (v >= 0) s.ally_next[v] = 1;
+        }
+    }
     int const known = std::min(n, len);
     s.seg.assign(static_cast<std::size_t>(known + cfg.max_depth + 4), 0);
     for (int k = 0; k < known; ++k) s.push_tail(s.idx(body[k]));

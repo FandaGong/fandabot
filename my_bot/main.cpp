@@ -1765,7 +1765,11 @@ int main() {
             // Depth-first over paths of 2..max_steps steps, no portals, no revisits.
             auto search = [&](auto&& self, Position at, Direction facing, int pearls, bool contested) -> void {
                 int const k = static_cast<int>(path.size());
-                if (k >= 2 && contested && pearls >= k - 1) {
+                // Worth it only if it pays: a 2-step sprint may break even
+                // (it takes a pearl the enemy would get), a longer one must
+                // grow us (90 of 97 sprints in 4 games were this, most for
+                // nothing but a nearby head).
+                if (k >= 2 && contested && pearls >= k - 1 + (k >= 3 ? 1 : 0)) {
                     Position const land = at;
                     bool bad = false;
                     for (auto const& e : enemies)
@@ -1794,8 +1798,10 @@ int main() {
                     int pe = pearls;
                     if (nt->has_pearl()) {
                         pe++;
+                        // Contested: an enemy head would walk onto it before
+                        // our walk would (we arrive on step k + 1).
                         for (Position const& r : racers)
-                            if (torus_dist(nx.x, nx.y, r.x, r.y, map_w, map_h) <= k + 1) c = true;
+                            if (torus_dist(nx.x, nx.y, r.x, r.y, map_w, map_h) < k + 1) c = true;
                     }
                     path.push_back(d);
                     tiles.push_back(nx);
@@ -1836,7 +1842,8 @@ int main() {
             }
         }
         if (!feeding) {
-            chamber::Decision const cd = chamber::plan(ct, chamber_world, P.chamber_airlock, P.tunnel_min_pearls);
+            chamber::Decision const cd = chamber::plan(ct, chamber_world, P.chamber_airlock, P.tunnel_min_pearls,
+                                                       room_body.data(), room_traced);
             if (cd.kind == chamber::Decision::SPLIT) {
                 turn_split(ct, cd.child);
                 finish_turn(ct);
@@ -1873,7 +1880,7 @@ int main() {
         int disperse_x = 0, disperse_y = 0;
         // Trauma only (316559: coverage r300 30% vs 54%, n 10 vs 30): the
         // general version was 24W vs 26W over 40 seeds (Slithery 0/4 vs 3/4).
-        if (g_strat.on_map("trauma") && round <= 150 && !feeding) {
+        if (P.fan_out && (g_strat.on_map("trauma") ? round <= 150 : round < FEED_ROUND) && !feeding && !am_king) {
             for (auto const& a : allies) {
                 if (!a.is_head) continue;
                 int dx = head_pos.x - a.pos.x, dy = head_pos.y - a.pos.y;

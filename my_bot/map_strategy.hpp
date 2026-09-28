@@ -43,10 +43,14 @@ struct Profile {
     const char* name = "general";
 
     // Splitting: minimum length to split off a 2-long child, by team size.
+    // Mid-game the length rule and the unit cap were what held splitting
+    // back (6 maps, r100-440: 11k turns a 4-7 long worker could not split
+    // for length, 6.8k for the 36-dragon cap). The game allows 64; 56 leaves
+    // room for the harpoon and evasion splits.
     int split_len_small = 4;   // fewer than 10 dragons
-    int split_len_mid = 6;     // 10..23 dragons
-    int split_len_large = 8;   // 24+ dragons
-    int max_units = 36;
+    int split_len_mid = 5;     // 10..23 dragons
+    int split_len_large = 6;   // 24+ dragons
+    int max_units = 56;
     int split_until_round = 443;
 
     // Combat.
@@ -119,6 +123,11 @@ struct Profile {
     // Pearl pull multiplier while an enemy head is within 4 of us: take the
     // pearls it is also after first.
     double contested_pearl_boost = 1.6;
+    // Fan-out: heads steer away from nearby allied heads (main.cpp 6c).
+    // Packs of our own small dragons boxing each other in were a third of
+    // our deaths (4 games); it was on for Trauma only.
+    bool fan_out = true;
+
     // Look-ahead (lookahead.hpp): search our own next moves as deep as the
     // time allows, and add weight x the best line's value to each move.
     // Times are the bot's own clock, which on the judge is virtual: 1 ms per
@@ -155,7 +164,7 @@ struct Profile {
     // Shorter dragons are never crowned. At most split_len_mid: workers split
     // at that length, so at 8 almost no dragon ever got long enough and there
     // was no King (longest 5-10 from r200 to r400 on half the maps).
-    int king_min_len = 6;
+    int king_min_len = 5;  // = split_len_mid
     int king_space_margin = 8;           // King enters no region smaller than its length + this
     double king_eject_child_frac = 1.0;  // doomed King's split: child = frac * length (>= 1 means length - 2)
     double king_repel = 6000.0;          // worker penalty for ending within 2 of the King's head or path
