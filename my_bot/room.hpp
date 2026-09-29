@@ -532,7 +532,8 @@ bool occupied_door(Controller const& ct, World const& world, Position door) {
 // Entering a room from `head` (the door) onto `entry`: the pearls lying in it
 // if, after the step, a way back out is proven; -1 otherwise.
 template <class World>
-int entry_pearls(Controller const& ct, World const& world, Position const* body, int traced, int len, Position entry) {
+int entry_pearls(Controller const& ct, World const& world, Position const* body, int traced, int len, Position entry,
+                 int harvest_min_pearls = 3) {
     Model m;
     if (!build(ct, world, entry, body[0], m)) return -1;
     if (m.blocked & ((1u << m.n) - 1)) return -1;
@@ -554,7 +555,7 @@ int entry_pearls(Controller const& ct, World const& world, Position const* body,
     // pearls the part that stays may be the price (a 2 long entering a full
     // 2x2 comes out as two 2s and leaves one 2 behind: +1 dragon, +2 length).
     if (escape(m, s) < 0 && safe_split(ct, m, s, len) == 0 &&
-        !escape_or_split(ct, m, s, 0, 0, 2, 3000, pearls >= 3))
+        !escape_or_split(ct, m, s, 0, 0, 2, 3000, pearls >= harvest_min_pearls))
         return -1;
     return pearls;
 }

@@ -32,6 +32,24 @@ submission while its games run, so ranked ladder games in that window play it to
 
     python3 autonomous_studio.py --genetic                       # loop forever
     python3 autonomous_studio.py --genetic --ga-opponents 2 --ga-maps 5 --once
+
+What the genetic search plays against (--ga-against; --genetic never calls an AI, and
+--no-ai / --no-claude keeps the plain cycle AI-free too):
+  ladder  server games vs a panel of leaderboard bots (above)
+  self    local games only, no server and no API key: the candidate vs the current bot,
+          the anchor bots (past server-proven versions) and any --ga-local-opponents dirs;
+          adopted when it beats them by --ga-self-min on the selection seeds and again on
+          fresh seeds (--ga-submit-adopted also submits it)
+  both    ladder, plus --ga-self-weight x the candidate's local net win rate vs that panel
+
+Every strategy weight is a knob (tools/evolve.py: HyperParams and Profile fields):
+    python3 autonomous_studio.py --list-knobs                    # values, ranges, what is tuned
+    python3 autonomous_studio.py --genetic --ga-against self --knobs "feed|trade|fan_out"
+    python3 autonomous_studio.py --genetic --skip-knobs "^la_" --knob-bounds feed_pull=2000:12000
+    python3 autonomous_studio.py --set feed_round=390 --set trade_pickup_reach=2 --list-knobs
+Knob settings may also live in studio_runs/knobs.json:
+    {"include": "regex", "exclude": "regex", "bounds": {"name": [lo, hi]}, "fixed": {"name": value}}
+(--set / "fixed" values are written into my_bot/ and never mutated.)
 """
 import argparse
 import datetime as dt
@@ -1193,6 +1211,89 @@ def ga_play_panel(api, me, panel, live, run_dir, st):
     return round(fit, 4), games
 
 
+def ga_local_panel(a):
+    """Local opponents for self-play fitness: the current bot, the anchors (past
+    server-proven bots) and --ga-local-opponents dirs."""
+    panel = [BOT_DIR] + anchors() + [os.path.abspath(d) for d in (a.ga_local_opponents or [])]
+    seen, out = set(), []
+    for d in panel:
+        if os.path.isdir(d) and d not in seen:
+            seen.add(d)
+            out.append(d)
+    return out
+
+
+def ga_local_maps(a):
+    maps = sorted(glob.glob(os.path.join(ROOT, "maps", "*.map")))
+    if a.ga_self_maps and a.ga_self_maps < len(maps):
+        maps = random.Random(a.ga_self_maps).sample(maps, a.ga_self_maps)  # fixed pick: comparable
+    return maps
+
+
+def local_fitness(cand, a, seeds):
+    """(net wins, games) of bot dir cand vs every local panel bot, both sides."""
+    jobs = max(1, (os.cpu_count() or 2) - 1)
+    net = games = 0
+    maps = ga_local_maps(a)
+    for opp in ga_local_panel(a):
+        res = evolve.score_local(cand, opp, seeds, jobs, maps)
+        net += sum(res)
+        games += len(res)
+    return net, games
+
+
+def ga_self_cycle(a):
+    """--ga-against self: one candidate, scored by local games only."""
+    st = load_state()
+    st["cycle"] += 1
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M")
+    save_state(st)
+    g = ga_load()
+    base = evolve.code_hash(BOT_DIR) + ":self:" + json.dumps(evolve.CONFIG, sort_keys=True)
+    if g.get("base") != base:
+        knobs = evolve.discover(BOT_DIR)
+        g = {"base": base, "knobs": knobs, "evaluated": [], "gen": 0}
+        panel = ga_local_panel(a)
+        log(f"=== genetic (self): tuning {len(knobs)} knobs vs {len(panel)} local bots "
+            f"({', '.join(os.path.relpath(d, ROOT) for d in panel)}) on {len(ga_local_maps(a))} maps")
+    knobs = g["knobs"]
+    if not knobs:
+        log("  no knobs to tune (check --knobs / --skip-knobs)")
+        return False
+    genome = evolve.propose(knobs, g["evaluated"], key="fitness")
+    cand = os.path.join(GA_DIR, "candidate")
+    shutil.rmtree(cand, ignore_errors=True)
+    shutil.copytree(BOT_DIR, cand, ignore=BUILD_JUNK)
+    evolve.apply(cand, knobs, genome)
+    diff = ", ".join(f"{k[1]} {k[3]:g}->{genome[k[1]]:g}" for k in knobs if abs(genome[k[1]] - k[3]) > 1e-9)
+    log(f"=== genetic (self) candidate {len(g['evaluated']) + 1}: {diff or 'no change'}")
+    net, games = local_fitness(cand, a, tuple(a.ga_self_seeds))
+    g["evaluated"].append({"genome": genome, "fitness": net, "games": games, "at": time.time()})
+    ga_save(g)
+    best = max(e["fitness"] for e in g["evaluated"])
+    log(f"  local net {net:+d} over {games} games (best so far {best:+d}, adopt at >= {a.ga_self_min})")
+    if net < a.ga_self_min:
+        return True
+    fresh = tuple(s + 1000 for s in a.ga_self_seeds)
+    net2, games2 = local_fitness(cand, a, fresh)
+    log(f"  fresh seeds: net {net2:+d} over {games2} games")
+    if net2 < a.ga_self_min:
+        g["evaluated"][-1]["failed_validation"] = True
+        ga_save(g)
+        return True
+    evolve.apply(BOT_DIR, knobs, genome)
+    add_anchor(BOT_DIR, st["cycle"])
+    log(f"  ADOPTED into my_bot/: {diff}")
+    with open(NOTES, "a") as f:
+        f.write(f"- {stamp} genetic (self-play): adopted {diff} (local net {net:+d}/{games}, fresh {net2:+d}/{games2})\n\n")
+    if a.ga_submit_adopted and not a.no_submit:
+        api = Api(load_key())
+        prev, new, err = submit_and_activate(api, f"ga-self-{stamp}", f"self-play genetic: {diff}"[:300], a)
+        log(f"  submission failed ({err})" if err else f"  submitted and active ({new and new['id']})")
+    ga_save({})
+    return True
+
+
 def ga_cycle(api, me, a):
     st = load_state()
     st["cycle"] += 1
@@ -1240,6 +1341,11 @@ def ga_cycle(api, me, a):
     evolve.apply(cand, knobs, genome)
     diff = ", ".join(f"{k[1]} {k[3]:g}->{genome[k[1]]:g}" for k in knobs if abs(genome[k[1]] - k[3]) > 1e-9)
     log(f"=== genetic gen {g['gen']} candidate {len(in_gen) + 1}/{a.ga_pop}: {diff or 'no change'}")
+    self_rate = 0.0
+    if a.ga_against == "both":
+        net, games = local_fitness(cand, a, tuple(a.ga_self_seeds))
+        self_rate = net / max(1, games)
+        log(f"  local self-play vs {len(ga_local_panel(a))} bots: net {net:+d} over {games} games")
     if a.ga_prefilter is not None:
         res = evolve.score_local(cand, BOT_DIR, (101,), max(1, (os.cpu_count() or 2) - 1))
         net = sum(res)
@@ -1264,7 +1370,7 @@ def ga_cycle(api, me, a):
         if inc.get("sub"):
             api.call("POST", f"/submissions/{inc['sub']}/activate")
         return True
-    delta = round(fit - inc["fitness"], 4)
+    delta = round(fit - inc["fitness"] + a.ga_self_weight * self_rate, 4)
     g["evaluated"].append({"genome": genome, "delta": delta, "fitness": fit, "gen": g["gen"], "sub": new["id"]})
     log(f"  candidate fitness {fit:+.3f} vs current {inc['fitness']:+.3f} (delta {delta:+.3f}) over {len(games)} games")
     if delta >= a.ga_min_gain:
@@ -1319,7 +1425,8 @@ def main():
                    help="skip maps already won vs the focus opponent by at least this longest-dragon margin")
     p.add_argument("--build-timeout", type=int, default=1200, help="seconds to wait for the server build")
     p.add_argument("--sleep", type=int, default=0, help="extra seconds between cycles (pacing is automatic)")
-    p.add_argument("--no-claude", action="store_true", help="scrim + digest only")
+    p.add_argument("--no-claude", "--no-ai", dest="no_claude", action="store_true",
+                   help="never call an AI: scrim + digest (+ idle-time genetic tuning unless --no-evolve)")
     p.add_argument("--no-submit", action="store_true")
     p.add_argument("--allow-tuning", action="store_true", help="accept Claude changes that only edit numbers")
     p.add_argument("--no-evolve", action="store_true", help="just sleep while waiting instead of genetic tuning")
@@ -1336,14 +1443,67 @@ def main():
                         "(fitness = mean win score per game + 0.01 x longest-dragon margin)")
     p.add_argument("--ga-prefilter", type=int, default=-2,
                    help="--genetic: skip candidates whose local net wins vs the current bot fall below this")
+    p.add_argument("--ga-against", choices=["ladder", "self", "both"], default="ladder",
+                   help="--genetic: score candidates on server games vs ladder bots, on local games vs "
+                        "itself/anchors/--ga-local-opponents (no server), or both")
+    p.add_argument("--ga-local-opponents", nargs="*", default=[],
+                   help="extra bot dirs for local self-play fitness (e.g. copies of other bots)")
+    p.add_argument("--ga-self-seeds", type=int, nargs="+", default=[101], help="seeds for local fitness games")
+    p.add_argument("--ga-self-maps", type=int, default=0, help="maps per local fitness run (0 = all)")
+    p.add_argument("--ga-self-min", type=int, default=4,
+                   help="--ga-against self: adopt at this local net win margin (and again on fresh seeds)")
+    p.add_argument("--ga-self-weight", type=float, default=0.5,
+                   help="--ga-against both: weight of the local net win rate added to the ladder delta")
+    p.add_argument("--ga-submit-adopted", action="store_true",
+                   help="--ga-against self: also submit an adopted candidate to the server")
+    p.add_argument("--list-knobs", action="store_true",
+                   help="print every numeric knob with its value and tuned range, then exit")
+    p.add_argument("--knobs", help="tune only knobs whose name matches this regex")
+    p.add_argument("--skip-knobs", help="never tune knobs whose name matches this regex")
+    p.add_argument("--knob-bounds", nargs="+", action="extend", default=[], metavar="NAME=LO:HI",
+                   help="search range overrides")
+    p.add_argument("--set", nargs="+", action="extend", default=[], metavar="NAME=VALUE",
+                   help="write these knob values into my_bot/ first, and keep them fixed")
+    p.add_argument("--knob-config", default=evolve.KNOB_CONFIG, help="json knob config (see above)")
     p.add_argument("--no-ga-prefilter", dest="ga_prefilter", action="store_const", const=None,
                    help="--genetic: send every candidate to the server")
     a = p.parse_args()
     a.focus = max(2, a.focus)  # the last batch per opponent evaluates only, so 2 is the minimum
 
     os.makedirs(RUNS, exist_ok=True)
+    bounds, fixed = {}, {}
+    for spec in a.knob_bounds:
+        name, rng = spec.split("=", 1)
+        lo, hi = rng.split(":")
+        bounds[name] = (float(lo), float(hi))
+    for spec in a.set:
+        name, val = spec.split("=", 1)
+        fixed[name] = float(val)
+    evolve.configure(include=a.knobs, exclude=a.skip_knobs, bounds=bounds, fixed=fixed, path=a.knob_config)
+    if evolve.CONFIG["fixed"]:
+        missing = evolve.set_values(BOT_DIR, evolve.CONFIG["fixed"])
+        if missing:
+            sys.exit(f"unknown knobs: {', '.join(missing)} (see --list-knobs)")
+        log("fixed knobs written into my_bot/: " + ", ".join(f"{k}={v:g}" for k, v in evolve.CONFIG["fixed"].items()))
+    if a.list_knobs:
+        print("\n".join(evolve.describe(BOT_DIR)))
+        return
     if a.genetic:
         a.no_claude = True
+    if a.genetic and a.ga_against == "self":
+        if not anchors():
+            add_anchor(BOT_DIR, 1)
+        while True:
+            try:
+                go = ga_self_cycle(a)
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:  # noqa: BLE001 - keep the loop alive
+                log(f"cycle crashed: {e!r}")
+                go = True
+                time.sleep(10)
+            if a.once or not go:
+                return
     if shutil.which("claude") is None and not a.no_claude:
         sys.exit("`claude` CLI not found on PATH")
     if not anchors():

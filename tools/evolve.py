@@ -36,8 +36,71 @@ JUNK = shutil.ignore_patterns(".unswbc-build", ".DS_Store", "*.bak")
 # Knobs that default to 0 (feature off in the general profile) need a scale to search;
 # these come from the values the map profiles use.
 ZERO_BOUNDS = {"head_contact_penalty": (0.0, 12000.0), "head_near_fraction": (0.0, 0.6),
-               "plan_weight": (0.0, 700.0)}
+               "plan_weight": (0.0, 700.0), "lookahead_weight": (0.0, 200.0)}
+# Ranges the game rules or the judge's CPU limit impose (default: value x 0.5..1.5,
+# ints x 0.7..1.3). A turn spending 100M CPU points kills the dragon, so the CPU
+# guards are never tuned unless a config asks for them.
+RULE_BOUNDS = {"split_len_small": (4, 6), "split_len_mid": (4, 8), "split_len_large": (4, 10),
+               "max_units": (24, 60), "king_min_len": (4, 10), "champ_elect_round": (300, 460),
+               "feed_round": (320, 480), "split_until_round": (250, 490), "feed_die_dist": (1, 5),
+               "trade_up_gain": (1, 4), "trade_pickup_reach": (1, 6), "lookahead_ms": (4.0, 20.0),
+               "lookahead_depth": (2, 4), "denial_sprint_max": (2, 3), "tunnel_cooldown": (0, 8),
+               "room_harvest_min_pearls": (2, 6), "harpoon_min_pearls": (2, 5), "tunnel_min_pearls": (2, 5)}
+NEVER_TUNED = {"cpu_soft_ms", "lookahead_until_ms"}
 FIELD = re.compile(r"^(\s*)(int|double)\s+([a-z_0-9]+)\s*=\s*(-?[0-9.]+)\s*;", re.M)
+KNOB_CONFIG = os.path.join(ROOT, "studio_runs", "knobs.json")
+# What to tune: set by configure() (the studio's flags) or read from KNOB_CONFIG:
+#   {"include": "regex", "exclude": "regex",
+#    "bounds": {"name": [lo, hi]}, "fixed": {"name": value}}
+# fixed values are written into the bot (set_values) and never mutated.
+CONFIG = {"include": None, "exclude": None, "bounds": {}, "fixed": {}}
+
+
+def configure(include=None, exclude=None, bounds=None, fixed=None, path=KNOB_CONFIG):
+    """Merge the knob config file (if any) with explicit settings (which win)."""
+    cfg = {"include": None, "exclude": None, "bounds": {}, "fixed": {}}
+    if path and os.path.exists(path):
+        try:
+            f = json.load(open(path))
+            cfg.update({k: f[k] for k in ("include", "exclude") if f.get(k)})
+            cfg["bounds"].update(f.get("bounds") or {})
+            cfg["fixed"].update(f.get("fixed") or {})
+        except (OSError, ValueError) as e:
+            print(f"[evolve] ignoring {path}: {e}")
+    if include:
+        cfg["include"] = include
+    if exclude:
+        cfg["exclude"] = exclude
+    cfg["bounds"].update(bounds or {})
+    cfg["fixed"].update(fixed or {})
+    CONFIG.clear()
+    CONFIG.update(cfg)
+    return CONFIG
+
+
+def all_fields(bot):
+    """{name: (file, type, value)} for every numeric HyperParams / Profile field."""
+    out = {}
+    params = os.path.join(bot, "params.hpp")
+    if os.path.exists(params):
+        for _, typ, name, val in FIELD.findall(open(params).read()):
+            out[name] = ("params.hpp", typ, float(val))
+    ms = open(os.path.join(bot, "map_strategy.hpp")).read()
+    block = re.search(r"struct Profile \{(.*?)\n\};", ms, re.S)
+    if block:
+        for _, typ, name, val in FIELD.findall(block.group(1)):
+            out[name] = ("map_strategy.hpp", typ, float(val))
+    return out
+
+
+def set_values(bot, values):
+    """Write {name: value} into the bot's knob definitions (any numeric field, tuned or
+    not). Returns the names it could not find."""
+    fields = all_fields(bot)
+    missing = [n for n in values if n not in fields]
+    knobs = [(fields[n][0], n, fields[n][1], fields[n][2], 0, 0) for n in values if n in fields]
+    apply(bot, knobs, {n: float(v) for n, v in values.items() if n in fields})
+    return missing
 
 
 def code_hash(bot):
@@ -68,9 +131,29 @@ def discover(bot):
                 continue
             if len(re.findall(rf"\b{name}\b", src)) > 1:  # read somewhere besides its definition
                 knobs.append(("map_strategy.hpp", name, typ, float(val)))
+    # Zero-default fields are read too (e.g. lookahead_weight): offer those with a scale.
+    fields = all_fields(bot)
+    seen = {k[1] for k in knobs}
+    for name, (f, typ, v) in fields.items():
+        if name not in seen and v == 0 and name in ZERO_BOUNDS and name not in shadowed and \
+                len(re.findall(rf"\b{name}\b", src)) > 1:
+            knobs.append((f, name, typ, v))
+    cfg = CONFIG
     out = []
     for f, name, typ, v in knobs:
-        if v == 0:
+        if name in cfg["fixed"]:
+            continue
+        if cfg["include"] and not re.search(cfg["include"], name):
+            continue
+        if cfg["exclude"] and re.search(cfg["exclude"], name):
+            continue
+        if name in NEVER_TUNED and name not in cfg["bounds"]:
+            continue
+        if name in cfg["bounds"]:
+            lo, hi = map(float, cfg["bounds"][name])
+        elif name in RULE_BOUNDS:
+            lo, hi = map(float, RULE_BOUNDS[name])
+        elif v == 0:
             if name not in ZERO_BOUNDS:
                 continue
             lo, hi = ZERO_BOUNDS[name]
@@ -80,12 +163,31 @@ def discover(bot):
                 lo, hi = min(lo, v - 1), max(hi, v + 1)
             if "round" in name:  # games last 500 rounds
                 hi = min(hi, 500)
+        lo, hi = min(lo, v), max(hi, v)  # the current value is always inside
         out.append((f, name, typ, v, lo, hi))
     return out
 
 
+def describe(bot):
+    """Lines listing every numeric knob: value, tuned range or why it is not tuned."""
+    tuned = {k[1]: k for k in discover(bot)}
+    lines = []
+    for name, (f, typ, v) in sorted(all_fields(bot).items(), key=lambda x: (x[1][0], x[0])):
+        if name in tuned:
+            _, _, _, _, lo, hi = tuned[name]
+            state = f"tuned {lo:g}..{hi:g}"
+        elif name in CONFIG["fixed"]:
+            state = f"fixed at {CONFIG['fixed'][name]:g}"
+        elif name in NEVER_TUNED:
+            state = "not tuned (CPU guard)"
+        else:
+            state = "not tuned (unread, overlaid, filtered or 0)"
+        lines.append(f"{f:17s} {name:28s} {typ:6s} {fmt(typ, v):>10s}  {state}")
+    return lines
+
+
 def fmt(typ, v):
-    return str(int(round(v))) if typ == "int" else f"{v:.4g}"
+    return str(int(round(v))) if typ == "int" else f"{v:.6g}"
 
 
 def apply(bot, knobs, genome):
@@ -131,9 +233,10 @@ def propose(knobs, evaluated, key="fitness"):
             for k, v in child.items()}
 
 
-def score_local(cand, ref, seeds, jobs):
-    """Play bot dir cand vs bot dir ref on every map in maps/, both sides: list of +1/0/-1."""
-    maps = sorted(glob.glob(os.path.join(ROOT, "maps", "*.map")))
+def score_local(cand, ref, seeds, jobs, maps=None):
+    """Play bot dir cand vs bot dir ref on every map in maps/ (or the given .map paths),
+    both sides: list of +1/0/-1."""
+    maps = maps or sorted(glob.glob(os.path.join(ROOT, "maps", "*.map")))
     for b in (cand, ref):
         subprocess.run(["unswbc", "run", "--no-replay", maps[0], b, b], cwd=ROOT, capture_output=True, timeout=600)
 
@@ -168,7 +271,7 @@ class Evolver:
 
     def _sync(self):
         """(Re)start the population whenever my_bot's code has changed."""
-        h = code_hash(BOT)
+        h = code_hash(BOT) + ":" + hashlib.sha1(json.dumps(CONFIG, sort_keys=True).encode()).hexdigest()[:8]
         if self.st.get("base") == h:
             return
         knobs = discover(BOT)
@@ -202,8 +305,9 @@ class Evolver:
         fit = sum(res)
         entry = {"genome": genome, "fitness": fit, "games": len(res),
                  "w": res.count(1), "l": res.count(-1), "at": time.time()}
+        base = self.st.get("base")
         self._sync()  # base may have changed while we played; then this result is stale
-        if self.st.get("base") == code_hash(BOT) and self.st["knobs"] == knobs:
+        if self.st.get("base") == base and self.st["knobs"] == knobs:
             self.st["evaluated"].append(entry)
             self.save()
             best = self.best()
