@@ -40,8 +40,6 @@ constexpr int MSG_CHAMPION        = 6;  // endgame champion beacon (hop count in
 // Endgame consolidation (copied from top-ladder opp: from ~r400 its small
 // dragons gather at its longest one and die next to it, n 45 -> 4, longest
 // 9 -> 57). Only the longest dragon scores, so we feed one champion.
-constexpr int CHAMP_ELECT_ROUND = 380;
-constexpr int FEED_ROUND        = 405;
 constexpr int LAST_FEED_ROUND   = 493;
 constexpr int CHAMP_MAX_HOPS    = 4;
 
@@ -1322,17 +1320,17 @@ int main() {
         // 2b. Endgame Champion Election & Feeding
         // -------------------------------------------------------------------
         // Each dragon believes it is the champion until it hears of a longer
-        // one. From FEED_ROUND the others walk to the champion and die beside
+        // one. From P.feed_round the others walk to the champion and die beside
         // its head so it eats their ceil(L/2) pearls.
         bool const champ_known = g_champ.fresh(round);
         // For the endgame a champion heard of in the last 60 rounds still
         // counts: it only grows. Trusting reports for 3 rounds (relayed at
         // most 4 hops) left most dragons believing they were the champion
         // themselves, and almost none fed (0-1 feed deaths a game).
-        bool const champ_heard = g_champ.id >= 0 && round - g_champ.round <= 60;
-        bool const am_champion = round >= CHAMP_ELECT_ROUND &&
+        bool const champ_heard = g_champ.id >= 0 && round - g_champ.round <= P.champ_memory_rounds;
+        bool const am_champion = round >= P.champ_elect_round &&
             (!champ_heard || my_len > g_champ.len || (my_len == g_champ.len && (my_id & 0x3F) <= g_champ.id));
-        bool const feeding = round >= FEED_ROUND && round <= LAST_FEED_ROUND && !am_champion && !g_macro.isolated_map_confirmed &&
+        bool const feeding = round >= P.feed_round && round <= LAST_FEED_ROUND && !am_champion && !g_macro.isolated_map_confirmed &&
             g_champ.len >= my_len + 2 && g_champ.len >= 6 &&
             torus_dist(head_pos.x, head_pos.y, g_champ.pos.x, g_champ.pos.y, map_w, map_h) + g_champ.hops <= 499 - round - 4;
         // King & Hive: from P.king_from_round the crown goes to the longest
@@ -1430,7 +1428,7 @@ int main() {
         // so mass snowballs into local champions. Portals only: on big maps
         // (Schooltime) it pulled mass away from the beacon champion.
         Position merge_head(-1, -1);
-        if (g_strat.on_map("portals") && !feeding && !am_champion && (!champ_known || g_champ.len < 6) && round >= FEED_ROUND && round <= LAST_FEED_ROUND && !g_macro.isolated_map_confirmed) {
+        if (g_strat.on_map("portals") && !feeding && !am_champion && (!champ_known || g_champ.len < 6) && round >= P.feed_round && round <= LAST_FEED_ROUND && !g_macro.isolated_map_confirmed) {
             int best_parts = my_len;
             for (auto const& a : allies) {
                 if (!a.is_head) continue;
@@ -1524,7 +1522,7 @@ int main() {
             crowded = (2 * heads_near + parts_near_tail >= 6);
         }
 
-        bool const allow_split = (!is_isolated_king && !crowded && !(am_champion && round >= FEED_ROUND) && !am_king && !feeding && my_units < P.max_units && round <= P.split_until_round);
+        bool const allow_split = (!is_isolated_king && !crowded && !(am_champion && round >= P.feed_round) && !am_king && !feeding && my_units < P.max_units && round <= P.split_until_round);
 
 
         // A child born on a portal mouth has not announced it yet (portal
@@ -1623,7 +1621,7 @@ int main() {
             // Within 3: the King moves too, so a feeder that waited for 2
             // chased it all endgame (0 feed deaths on Stronghold/Schooltime);
             // the drops lie 3 off at most, and pearls pull it.
-            if (d_champ <= 3 && !contested) {
+            if (d_champ <= P.feed_die_dist && !contested) {
                 turn_move(ct, current_facing.get_opposite());
                 finish_turn(ct);
                 continue;
@@ -1654,7 +1652,7 @@ int main() {
         // Outnumbering them around it is not enough: with our teammates still
         // far off, their nearest head ate the drops (a losing trade).
         auto hunt_target = [&](DragonScan const& e) {
-            if (e.length >= my_len + 2) return true;
+            if (e.length >= my_len + P.trade_up_gain) return true;
             int ally_reach = 99, enemy_reach = 99;
             for (auto const& a : allies) {
                 if (!a.is_head) continue;
@@ -1664,7 +1662,7 @@ int main() {
                 if (!o.is_head || o.id == e.id) continue;
                 enemy_reach = std::min(enemy_reach, torus_dist(o.pos.x, o.pos.y, e.pos.x, e.pos.y, map_w, map_h));
             }
-            return ally_reach <= 3 && ally_reach < enemy_reach;
+            return ally_reach <= P.trade_pickup_reach && ally_reach < enemy_reach;
         };
 
         // -------------------------------------------------------------------
@@ -1904,14 +1902,14 @@ int main() {
         int disperse_x = 0, disperse_y = 0;
         // Trauma only (316559: coverage r300 30% vs 54%, n 10 vs 30): the
         // general version was 24W vs 26W over 40 seeds (Slithery 0/4 vs 3/4).
-        if (P.fan_out && (g_strat.on_map("trauma") ? round <= 150 : round < FEED_ROUND) && !feeding && !am_king) {
+        if (P.fan_out && (g_strat.on_map("trauma") ? round <= 150 : round < P.feed_round) && !feeding && !am_king) {
             for (auto const& a : allies) {
                 if (!a.is_head) continue;
                 int dx = head_pos.x - a.pos.x, dy = head_pos.y - a.pos.y;
                 if (dx > map_w / 2) dx -= map_w; else if (dx < -map_w / 2) dx += map_w;
                 if (dy > map_h / 2) dy -= map_h; else if (dy < -map_h / 2) dy += map_h;
                 int const d = std::abs(dx) + std::abs(dy);
-                if (d == 0 || d > 6) continue;
+                if (d == 0 || d > P.fan_out_radius) continue;
                 int const sgx = (dx > 0) - (dx < 0), sgy = (dy > 0) - (dy < 0);
                 disperse_x += sgx * (7 - d);
                 disperse_y += sgy * (7 - d);
@@ -2123,7 +2121,7 @@ int main() {
                     // risk the turn's CPU limit.
                     int const room_pearls = (am_king || turn_ms() > P.cpu_soft_ms)
                                                 ? -1
-                                                : room::entry_pearls(ct, chamber_world, room_body.data(), room_traced, my_len, nxt);
+                                                : room::entry_pearls(ct, chamber_world, room_body.data(), room_traced, my_len, nxt, P.room_harvest_min_pearls);
                     if (room_pearls < 0) {
                         moves[i].is_hard_invalid = true;
                         continue;
@@ -2345,7 +2343,7 @@ int main() {
                 // penalties near the King (at 1500 feeders stalled 3-5 off).
                 Position const goal = champ_head.x != -1 ? champ_head : g_champ.pos;
                 int const d_goal = torus_dist(nxt.x, nxt.y, goal.x, goal.y, map_w, map_h);
-                score += (40.0 - std::min(d_goal, 40)) * 6000.0;
+                score += (40.0 - std::min(d_goal, 40)) * P.feed_pull;
             } else if (merge_head.x != -1) {
                 int const d_goal = torus_dist(nxt.x, nxt.y, merge_head.x, merge_head.y, map_w, map_h);
                 score += (40.0 - std::min(d_goal, 40)) * 1500.0;
@@ -2360,7 +2358,7 @@ int main() {
                 if (sx > 1) sx = -1; else if (sx < -1) sx = 1;
                 if (sy > 1) sy = -1; else if (sy < -1) sy = 1;
                 double const norm = std::sqrt(double(disperse_x * disperse_x + disperse_y * disperse_y));
-                score += (sx * disperse_x + sy * disperse_y) / norm * 2600.0;
+                score += (sx * disperse_x + sy * disperse_y) / norm * P.fan_out_weight;
             }
 
             // 7. Map-specific planner and head-contact avoidance (0 on the general profile)
@@ -2475,6 +2473,12 @@ int main() {
                 cfg.round = round;
                 cfg.max_depth = P.lookahead_depth;
                 cfg.hunter = g_strat.may_trade(ct) && my_len <= 3;
+                cfg.w_length = P.la_w_length;
+                cfg.w_territory = P.la_w_territory;
+                cfg.w_contact = P.la_w_contact;
+                cfg.w_near = P.la_w_near;
+                cfg.w_boxed = P.la_w_boxed;
+                cfg.w_trapped = P.la_w_trapped;
                 look::Result const la = look::search(ct, chamber_world, map_w, map_h, room_body.data(), room_traced, my_len,
                                                      visible_pearls, firsts, cfg);
                 if (la.depth >= 2) {
@@ -2735,7 +2739,7 @@ int main() {
         // Endgame: announce ourselves as champion, or relay the champion we heard.
         // Before the endgame the crown beacon takes every other round, so pearl
         // and enemy reports still get through.
-        bool const crown_beacon = round >= CHAMP_ELECT_ROUND || (king_active && round % 2 == 0);
+        bool const crown_beacon = round >= P.champ_elect_round || (king_active && round % 2 == 0);
         if (crown_beacon && !g_macro.isolated_map_confirmed) {
             if (am_champion || am_king) {
                 payload = encode_sonar_64(MSG_CHAMPION, my_id, head_pos.x, head_pos.y, my_len);

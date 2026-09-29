@@ -123,6 +123,33 @@ struct Profile {
     // Pearl pull multiplier while an enemy head is within 4 of us: take the
     // pearls it is also after first.
     double contested_pearl_boost = 1.6;
+    // Endgame feed (main.cpp 2b): from feed_round workers walk to the
+    // champion (elected from champ_elect_round) and die within feed_die_dist
+    // of its head; a champion report counts for champ_memory_rounds.
+    int champ_elect_round = 380;
+    int feed_round = 405;
+    int champ_memory_rounds = 60;
+    int feed_die_dist = 3;
+    double feed_pull = 6000.0;         // score per tile closer to the champion
+    // Trades (hunt_target): an up-trade needs the enemy trade_up_gain longer;
+    // otherwise one of our heads must be within trade_pickup_reach of the drops
+    // and nearer than every other enemy head.
+    int trade_up_gain = 2;
+    int trade_pickup_reach = 3;
+    // Rooms: pearls a room must hold for a harvest that may leave its last
+    // staying part behind (room.hpp entry_pearls).
+    int room_harvest_min_pearls = 3;
+    // Fan-out strength and reach (ally heads within this many tiles).
+    double fan_out_weight = 2600.0;
+    int fan_out_radius = 6;
+    // Look-ahead gut check (lookahead.hpp Config), used when lookahead_weight > 0.
+    double la_w_length = 10.0;
+    double la_w_territory = 1.0;
+    double la_w_contact = 60.0;
+    double la_w_near = 15.0;
+    double la_w_boxed = 40.0;
+    double la_w_trapped = 500.0;
+
     // Fan-out: heads steer away from nearby allied heads (main.cpp 6c).
     // Packs of our own small dragons boxing each other in were a third of
     // our deaths (4 games); it was on for Trauma only.
