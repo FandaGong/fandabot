@@ -443,6 +443,9 @@ struct SpaceEvaluation {
     int pit_depth = 0;  // tiles from start to the dead end (cul-de-sac only)
 };
 
+// Pearls seen lying somewhere (removed when seen gone).
+static std::vector<Position> g_known_active_pearls;
+
 // A step for the dead-end walks below: -1 kelp, 0 a portal whose exit is not
 // known (open, as far as we can tell), 1 onto `out` (through a portal to its
 // real exit on an identified map).
@@ -483,7 +486,12 @@ SpaceEvaluation evaluate_space_safety(Controller const& ct, Position start, Dire
         }
         if (result.has_portal) break;
         // Counted here: a dead end returns before the region fill below.
-        if (cur_t && (cur_t->has_pearl() || (cur_t->get_pearl_time() >= 1 && cur_t->get_pearl_time() <= 2))) result.pit_pearls++;
+        // Beyond sight, the pearls we remember lying there count too: a
+        // 4-deep tunnel's far pearl is out of sight from its mouth, and the
+        // 3 pearls it held read as 2 (below the entry rule).
+        if (cur_t ? (cur_t->has_pearl() || (cur_t->get_pearl_time() >= 1 && cur_t->get_pearl_time() <= 2))
+                  : std::find(g_known_active_pearls.begin(), g_known_active_pearls.end(), curr) != g_known_active_pearls.end())
+            result.pit_pearls++;
 
         int forward_exits = 0;
         Direction next_dir = cur_dir;
@@ -746,7 +754,6 @@ static bool g_born_big = false;
 // Born mid-game at all: a split child (set on our first turn).
 static bool g_born_child = false;
 static int g_just_exited_portal_id = -1;
-static std::vector<Position> g_known_active_pearls;
 static Position g_king_pos(-1, -1);
 
 // Best champion heard over sonar (possibly relayed).
@@ -1318,8 +1325,13 @@ int main() {
         // one. From FEED_ROUND the others walk to the champion and die beside
         // its head so it eats their ceil(L/2) pearls.
         bool const champ_known = g_champ.fresh(round);
+        // For the endgame a champion heard of in the last 60 rounds still
+        // counts: it only grows. Trusting reports for 3 rounds (relayed at
+        // most 4 hops) left most dragons believing they were the champion
+        // themselves, and almost none fed (0-1 feed deaths a game).
+        bool const champ_heard = g_champ.id >= 0 && round - g_champ.round <= 60;
         bool const am_champion = round >= CHAMP_ELECT_ROUND &&
-            (!champ_known || my_len > g_champ.len || (my_len == g_champ.len && (my_id & 0x3F) <= g_champ.id));
+            (!champ_heard || my_len > g_champ.len || (my_len == g_champ.len && (my_id & 0x3F) <= g_champ.id));
         bool const feeding = round >= FEED_ROUND && round <= LAST_FEED_ROUND && !am_champion && !g_macro.isolated_map_confirmed &&
             g_champ.len >= my_len + 2 && g_champ.len >= 6 &&
             torus_dist(head_pos.x, head_pos.y, g_champ.pos.x, g_champ.pos.y, map_w, map_h) + g_champ.hops <= 499 - round - 4;
@@ -1385,7 +1397,20 @@ int main() {
 
         Position champ_head(-1, -1);
         if (feeding) {
-            // The champion's head is the visible allied head nearest its last report.
+            // The champion's head: by its id (the beacon carries it) when in
+            // sight, wherever it has moved since the report...
+            // (The beacon carries id & 63, so several dragons share it: the
+            // one that also looks long.)
+            int best_parts = 2;
+            for (auto const& a : allies) {
+                if (!a.is_head || (a.id & 0x3F) != g_champ.id) continue;
+                int parts = 0;
+                for (auto const& b : allies) parts += (b.id == a.id);
+                if (parts > best_parts) { best_parts = parts; champ_head = a.pos; }
+            }
+        }
+        if (feeding && champ_head.x == -1) {
+            // ...else the visible allied head nearest its last report.
             int best_d = g_champ.hops + 4;
             for (auto const& a : allies) {
                 if (!a.is_head) continue;
@@ -1595,7 +1620,10 @@ int main() {
             for (auto const& e : enemies) {
                 if (e.is_head && torus_dist(head_pos.x, head_pos.y, e.pos.x, e.pos.y, map_w, map_h) <= d_champ) contested = true;
             }
-            if (d_champ <= 2 && !contested) {
+            // Within 3: the King moves too, so a feeder that waited for 2
+            // chased it all endgame (0 feed deaths on Stronghold/Schooltime);
+            // the drops lie 3 off at most, and pearls pull it.
+            if (d_champ <= 3 && !contested) {
                 turn_move(ct, current_facing.get_opposite());
                 finish_turn(ct);
                 continue;
@@ -1619,28 +1647,24 @@ int main() {
 
         // An enemy head worth a short dragon's head-to-head trade (both die,
         // each dropping ceil(L/2) pearls where it stood):
-        //   * it is longer than us (an up-trade), or
-        //   * we hold the ground: more of our heads than theirs around it, so
-        //     trading one for one keeps the area ours, or
-        //   * an ally of ours is nearer the drops than any other enemy head:
-        //     it eats both and splits again (2 v 1: trade one, the other
-        //     picks up the 2 pearls and divides).
+        //   * a real up-trade: it is at least 2 longer than us, or
+        //   * one of our other heads is nearer the drops than every other
+        //     enemy head, and close (within 3): it eats both and splits again
+        //     (2 v 1: trade one, the other picks up the 2 pearls and divides).
+        // Outnumbering them around it is not enough: with our teammates still
+        // far off, their nearest head ate the drops (a losing trade).
         auto hunt_target = [&](DragonScan const& e) {
-            if (e.length >= 4 || e.length > my_len) return true;
-            int ours = 1, theirs = 0, ally_reach = 99, enemy_reach = 99;
+            if (e.length >= my_len + 2) return true;
+            int ally_reach = 99, enemy_reach = 99;
             for (auto const& a : allies) {
                 if (!a.is_head) continue;
-                int const d = torus_dist(a.pos.x, a.pos.y, e.pos.x, e.pos.y, map_w, map_h);
-                if (d <= 4) ours++;
-                ally_reach = std::min(ally_reach, d);
+                ally_reach = std::min(ally_reach, torus_dist(a.pos.x, a.pos.y, e.pos.x, e.pos.y, map_w, map_h));
             }
             for (auto const& o : enemies) {
-                if (!o.is_head) continue;
-                int const d = torus_dist(o.pos.x, o.pos.y, e.pos.x, e.pos.y, map_w, map_h);
-                if (d <= 4) theirs++;
-                if (o.id != e.id) enemy_reach = std::min(enemy_reach, d);
+                if (!o.is_head || o.id == e.id) continue;
+                enemy_reach = std::min(enemy_reach, torus_dist(o.pos.x, o.pos.y, e.pos.x, e.pos.y, map_w, map_h));
             }
-            return ours > theirs || (ally_reach <= 3 && ally_reach < enemy_reach);
+            return ally_reach <= 3 && ally_reach < enemy_reach;
         };
 
         // -------------------------------------------------------------------
@@ -1984,7 +2008,13 @@ int main() {
                         continue;
                     } else {
                         bool const strike_king = striking && occupant->get_id() == enemy_king_id;
-                        if (g_strat.may_trade(ct) && (my_len <= 3 || strike_king) && (occupant->get_id() >= 4 || round <= 430 || strike_king)) {
+                        // Only a trade that pays (hunt_target): otherwise the
+                        // drops go to their nearest head.
+                        bool worth = strike_king;
+                        for (auto const& e : enemies)
+                            if (e.is_head && e.id == occupant->get_id()) worth = worth || hunt_target(e);
+                        if (g_strat.may_trade(ct) && (my_len <= 3 || strike_king) && worth &&
+                            (occupant->get_id() >= 4 || round <= 430 || strike_king)) {
                             moves[i].score = 120000.0;
                             safe_forward_move_count++;
                             continue;
@@ -2311,9 +2341,11 @@ int main() {
 
             // 6b. Endgame feeding: walk to the champion.
             if (feeding) {
+                // Strong enough to beat the pearl pull and the crowding
+                // penalties near the King (at 1500 feeders stalled 3-5 off).
                 Position const goal = champ_head.x != -1 ? champ_head : g_champ.pos;
                 int const d_goal = torus_dist(nxt.x, nxt.y, goal.x, goal.y, map_w, map_h);
-                score += (40.0 - std::min(d_goal, 40)) * 1500.0;
+                score += (40.0 - std::min(d_goal, 40)) * 6000.0;
             } else if (merge_head.x != -1) {
                 int const d_goal = torus_dist(nxt.x, nxt.y, merge_head.x, merge_head.y, map_w, map_h);
                 score += (40.0 - std::min(d_goal, 40)) * 1500.0;
@@ -2409,8 +2441,9 @@ int main() {
 
             score += moves[i].score_bonus;
 
-            // Teamwork: leave an allied head a way out.
-            if (P.ally_cut_penalty > 0 && cuts_off_ally(ct, nxt)) score -= P.ally_cut_penalty;
+            // Teamwork: leave an allied head a way out (a feeder closing in on
+            // the King is meant to crowd it: it dies there next turn).
+            if (P.ally_cut_penalty > 0 && !(feeding && champ_head.x != -1) && cuts_off_ally(ct, nxt)) score -= P.ally_cut_penalty;
 
             moves[i].score = score;
         }
