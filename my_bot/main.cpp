@@ -36,6 +36,7 @@ constexpr int MSG_PEARL_BROADCAST = 3;
 constexpr int MSG_PORTAL_LOCK     = 4;
 constexpr int MSG_KING_BEACON     = 5;
 constexpr int MSG_CHAMPION        = 6;  // endgame champion beacon (hop count in bits 10-13)
+constexpr int MSG_BARREN          = 7;  // the 7x7 window around (tx, ty) holds no spawner
 
 // Endgame consolidation (copied from top-ladder opp: from ~r400 its small
 // dragons gather at its longest one and die next to it, n 45 -> 4, longest
@@ -427,6 +428,38 @@ int find_frontier_dist(Controller const& ct, Position start, int round, int w, i
     return INF_DIST;
 }
 
+// Walking distance from start to the nearest tile that may hold pearls: a
+// spawner we know of, or a tile nobody on our team has seen (seen tiles
+// include those a teammate reported barren, MSG_BARREN). A region we have
+// seen and found empty is worth nothing: on Devil the 5x16 starting box has
+// no spawner at all, and with nothing in sight the unvisited-tile penalties
+// drew dragon after dragon into its far corners.
+int find_value_dist(Controller const& ct, Position start, int w, int h) {
+    g_queue.clear();
+    std::fill(g_bfs_visited, g_bfs_visited + (w * h), 0);
+    int const s_idx = to_idx(start.x, start.y, w);
+    g_bfs_visited[s_idx] = 1;
+    g_queue.push(s_idx, 0);
+    while (!g_queue.empty()) {
+        int const curr = g_queue.pop_val();
+        int const d = g_queue.pop_dist();
+        if (g_macro.is_spawner[curr] || g_macro.last_seen_round[curr] < 0) return d;
+        if (d >= 30) continue;
+        Position const cpos(idx_x(curr, w), idx_y(curr, w));
+        for (Direction dir : Direction::get_direction_list()) {
+            Position nxt;
+            if (!distance_step(ct, cpos, dir, nxt)) continue;
+            int const nidx = to_idx(nxt.x, nxt.y, w);
+            if (g_bfs_visited[nidx]) continue;
+            Tile const* nt = ct.get_tile(nxt);
+            if (nt && nt->get_dragon()) continue;
+            g_bfs_visited[nidx] = 1;
+            g_queue.push(nidx, d + 1);
+        }
+    }
+    return INF_DIST;
+}
+
 // ---------------------------------------------------------------------------
 // Space Safety & Tail-Reachability Loop Theory
 // ---------------------------------------------------------------------------
@@ -732,6 +765,7 @@ struct MoveCandidate {
     int dist_to_portal = INF_DIST;
     int dist_to_spawner = INF_DIST;
     int dist_to_frontier = INF_DIST;
+    int dist_to_value = INF_DIST;  // to a known spawner or unseen tile (find_value_dist)
     bool on_pearl = false;
     bool on_spawning_pearl = false;
     bool pit_harvest = false;
@@ -1158,6 +1192,19 @@ int main() {
                 } else if (s_type == MSG_PORTAL_LOCK) {
                     // Our own announcement come round again is not a lock.
                     if (!(Position(s_tx, s_ty) == head_pos)) g_portal_locks.push_back({s_len, Position(s_tx, s_ty), round + s_id + 1});
+                } else if (s_type == MSG_BARREN) {
+                    // A teammate saw no spawner in the 7x7 window around
+                    // (tx, ty): count it as seen and empty, so we do not go
+                    // and look (split children know nothing of the map).
+                    for (int dy = -3; dy <= 3; ++dy) {
+                        for (int dx = -3; dx <= 3; ++dx) {
+                            int const bx = ((s_tx + dx) % map_w + map_w) % map_w, by = ((s_ty + dy) % map_h + map_h) % map_h;
+                            int const bi = to_idx(bx, by, map_w);
+                            if (g_macro.is_spawner[bi]) continue;
+                            if (g_macro.last_seen_round[bi] < 0) g_macro.last_seen_round[bi] = static_cast<int16_t>(round - 1);
+                            g_strat.note_barren(bx, by);
+                        }
+                    }
                 } else if (s_type == MSG_PEARL_CLAIM) {
                     if (s_len > my_len || (s_len == my_len && s_id < my_id)) {
                         claimed_pearl_targets.emplace_back(s_tx, s_ty);
@@ -1186,10 +1233,12 @@ int main() {
         std::vector<Position> upcoming_spawns;
         std::vector<Position> visible_portals;
 
+        bool window_barren = true;  // no pearl and no spawner anywhere in sight
         for (Tile const& tile : ct.get_tiles()) {
             Position pos = tile.get_position();
             int p_idx = to_idx(pos.x, pos.y, map_w);
             g_macro.last_seen_round[p_idx] = round;
+            if (tile.has_pearl() || tile.get_pearl_time() >= 0 || g_macro.is_spawner[p_idx]) window_barren = false;
 
             int p_time = tile.get_pearl_time();
             g_macro.pearl_countdown[p_idx] = p_time;
@@ -1925,6 +1974,13 @@ int main() {
         bool const frontier_scout = g_strat.on_map("trophy");
         bool enemy_head_seen = false;
         for (auto const& e : enemies) enemy_head_seen |= e.is_head;
+        // Dead zone: nothing that may hold pearls within value_zone steps
+        // (a region seen and found empty). Only there does the value pull
+        // steer: everywhere, it overrode the planner and halved the pearls
+        // eaten in the first 100 rounds on Devil.
+        int const head_value_d = find_value_dist(ct, head_pos, map_w, map_h);
+        bool const in_dead_zone = P.value_pull > 0 && my_voronoi_pearls.empty() && !feeding &&
+                                  head_value_d >= P.value_zone;
         // Contested ground: with an enemy head within 4 every pearl here is
         // one it may take, so pearls pull harder (it loses what we eat).
         double pearl_mult = 1.0;
@@ -2202,6 +2258,9 @@ int main() {
                 if (frontier_scout && my_voronoi_pearls.empty() && !feeding && !enemy_head_seen) {
                     moves[i].dist_to_frontier = find_frontier_dist(ct, nxt, round, map_w, map_h);
                 }
+                if (in_dead_zone || disperse_x != 0 || disperse_y != 0) {
+                    moves[i].dist_to_value = find_value_dist(ct, nxt, map_w, map_h);
+                }
                 safe_forward_move_count++;
             } else {
                 moves[i].flood_space = 45;
@@ -2328,6 +2387,11 @@ int main() {
 
             // 6a. Frontier scouting: with no pearl of our own in sight, head for
             // the nearest ground we have not seen (opp enters new tiles 40% early vs 30%).
+            // No pearl of ours in sight: walk towards ground that may hold
+            // some, out of regions seen empty.
+            if (in_dead_zone && moves[i].dist_to_value < INF_DIST) {
+                score += (31.0 - std::min(moves[i].dist_to_value, 31)) * P.value_pull;
+            }
             if (moves[i].dist_to_frontier < INF_DIST) {
                 score += (FRONTIER_DEPTH + 1.0 - moves[i].dist_to_frontier) * 400.0;
             }
@@ -2353,7 +2417,12 @@ int main() {
             // 4.0 (they split and scatter; ours trail each other). Early on a
             // head steers along the vector pointing away from its nearby
             // ally heads, so siblings of a split leave in opposite directions.
-            if (disperse_x != 0 || disperse_y != 0) {
+            // Not in a dead zone: there, away from our heads is deeper into
+            // nothing (Devil's starting box: allies in its middle sent the
+            // rest to its top and bottom walls, turn after turn).
+            // Nor down a step that takes us further from any ground that may
+            // hold pearls: away from allies, yes; into nothing, no.
+            if ((disperse_x != 0 || disperse_y != 0) && !in_dead_zone && moves[i].dist_to_value <= head_value_d) {
                 int sx = nxt.x - head_pos.x, sy = nxt.y - head_pos.y;
                 if (sx > 1) sx = -1; else if (sx < -1) sx = 1;
                 if (sy > 1) sy = -1; else if (sy < -1) sy = 1;
@@ -2753,6 +2822,11 @@ int main() {
         queue_sonar(Direction::EAST,  payload);
         queue_sonar(Direction::SOUTH, payload);
         queue_sonar(Direction::WEST,  payload);
+        // Tell teammates when all we see is barren (one beam, turning each
+        // round; the champion beacon keeps all four late on).
+        if (window_barren && round < P.champ_elect_round) {
+            queue_sonar(Direction::get_direction_list()[round % 4], encode_sonar_64(MSG_BARREN, my_id, head_pos.x, head_pos.y, 0));
+        }
 
         finish_turn(ct);
     }

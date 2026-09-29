@@ -187,6 +187,11 @@ struct Profile {
     // ahead, coils on its own tail to run the clock; every other dragon is a
     // worker that splits, harvests pockets and keeps clear of the King.
     bool king = true;
+    // Pull, per tile, towards the nearest ground that may hold pearls (a known
+    // spawner or an unseen tile) when no pearl of ours is in sight: out of
+    // regions seen empty (Devil's starting box). 0 turns it off.
+    double value_pull = 600.0;
+    int value_zone = 4;  // ...only this far or more from any such ground (a dead zone)
     int king_from_round = 100;           // crown + beacon from here (endgame champion from 380 regardless)
     // Shorter dragons are never crowned. At most split_len_mid: workers split
     // at that length, so at 8 almost no dragon ever got long enough and there
@@ -624,6 +629,21 @@ private:
     }
 
     // Update pearl knowledge from the visible window.
+  public:
+    // A teammate reported (x, y) barren: no spawner (unless we saw one).
+    void note_barren(int x, int y) {
+        if (!map_known()) return;
+        int const t = map_.idx(x, y);
+        if (spawner_[t] < 0) {
+            spawner_[t] = 0;
+            if (!counted_[t]) {
+                counted_[t] = 1;
+                seen_tiles_++;
+            }
+        }
+    }
+
+  private:
     void observe(Controller const& ct) {
         enemy_heads_.clear();
         std::fill(blocked_.begin(), blocked_.end(), 0);
