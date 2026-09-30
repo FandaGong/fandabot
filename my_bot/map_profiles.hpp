@@ -130,8 +130,9 @@ inline Profile queen_of_spades() {
     Profile p = known_base("queen-pockets");
     strong_planner(p);
     own_side(p);
-    // Portal-aware distances lost here (6/12 vs 10/12 with the old step).
-    p.portal_distances = false;
+    // Portal-aware distances on: with the old step the nub by the portal
+    // looked like a dead end once the pocket was farmed (it lost 6/12 vs
+    // 10/12 before the pocket planner).
     return p;
 }
 
@@ -187,12 +188,25 @@ inline Profile big_empty() {
 inline Profile slithery_fight() {
     Profile p = known_base("slithery-planner");
     strong_planner(p);
+    // Local-superiority trades lost here (7-17 over two seed sets).
+    p.trade_local_edge = 0;
+    return p;
+}
+
+// Trauma (48x24): pens and a portal maze. General settings, but it keeps the
+// old split lengths: splitting at 4 with 10+ dragons walled the extra heads
+// into the maze (2-10 vs 5/6).
+inline Profile trauma() {
+    Profile p = general_profile();
+    p.name = "trauma-maze";
+    p.split_len_mid = 5;
+    p.split_len_large = 6;
     return p;
 }
 
 }  // namespace profiles
 
-// Stronghold, Trauma, Autarky and Prisoners Dilemma have no profile any more
+// Stronghold, Autarky and Prisoners Dilemma have no profile any more
 // (Big Empty keeps only its swarm settings): theirs were tuned to the original pearl layouts, and on
 // pearl-timing variants (tools/pearl_variants.py) plus the original maps the
 // general settings beat them (32 games each, general first): Autarky 20-4,
@@ -212,6 +226,7 @@ inline Profile const* profile_for(char const* key) {
         {"trophy", profiles::trophy},
         {"big_empty", profiles::big_empty},
         {"slithery_fight", profiles::slithery_fight},
+        {"trauma", profiles::trauma},
     };
     constexpr std::size_t n = sizeof(table) / sizeof(table[0]);
     static Profile cache[n];

@@ -47,15 +47,39 @@ struct Profile {
     // back (6 maps, r100-440: 11k turns a 4-7 long worker could not split
     // for length, 6.8k for the 36-dragon cap). The game allows 64; 56 leaves
     // room for the harpoon and evasion splits.
+    // Server: in our losses the opp split almost only at 4 and had 40
+    // dragons by r300 to our 24.5 (we waited for 5-6 once we had 10+).
+    // Always 4 vs 5/6: 100-80 on all maps (Devil, Schooltime 10-2), but
+    // Trauma 2-10 (its profile keeps 5/6).
     int split_len_small = 4;   // fewer than 10 dragons
-    int split_len_mid = 5;     // 10..23 dragons
-    int split_len_large = 6;   // 24+ dragons
+    int split_len_mid = 4;     // 10..23 dragons
+    int split_len_large = 4;   // 24+ dragons
+    // On open ground (fewer than division_max_area tiles, kelp on under
+    // division_max_kelp of the edges) split one sooner at 10+ and 24+
+    // dragons: more heads find and finish the opponent (Default 20/20,
+    // Autarky 18/20, mostly by elimination). Big maps go to the tiebreak and
+    // mazes wall the extra heads in (Schooltime 9/20, Trauma and Portals 8/20).
+    int division_max_area = 1500;
+    double division_max_kelp = 0.2;
     int max_units = 56;
     int split_until_round = 443;
 
     // Combat.
     bool kamikaze = true;              // short dragons may trade themselves for enemy heads
     int kamikaze_min_units = 1;        // ...but only while the team has at least this many dragons
+    // Survival: with this many dragons or fewer nobody trades (hunters
+    // included) and every dragon keeps away from enemy heads (flee). cheji bt
+    // (2122) fell to 2 dragons and recovered; its deaths at <= 5 units were
+    // rarely next to our heads, while our last dragons all died head-to-head
+    // (eliminated 7/10). 0: off. Self-play vs off: 6 from r0 66-114 (maps
+    // starting with 1-3 dragons never traded), 4 from r40 89-91 (it rarely
+    // triggers against ourselves; it is for collapses vs stronger bots).
+    int survive_units = 4;
+    int survive_from_round = 40;   // not before: maps start with 1-3 dragons
+    bool survive_flee = true;      // survivors also flee enemy heads
+    int min_trade_units(int round) const {
+        return round >= survive_from_round ? std::max(kamikaze_min_units, survive_units + 1) : kamikaze_min_units;
+    }
     double head_contact_penalty = 659.1;   // cost of ending next to an enemy head (h2h risk)
     double head_near_fraction = 0.1739;   // fraction of that cost for ending two steps away
     int head_contact_min_len = 4;      // shorter dragons are hunters and ignore the penalty
@@ -71,6 +95,15 @@ struct Profile {
     // through the portal. Ally portal head-to-heads 283 -> 13 in 30 self-play
     // games; win rate vs the same bot without it 179-179-2.
     bool portal_locks = true;
+    // Bad portals (main.cpp): the first dragon through a portal warns the
+    // team off it when the far side is barren or an enemy head waits there.
+    bool portal_warnings = true;
+    // Dragons this long don't count an unseen portal as a way out (space
+    // check and exits): the far side may be blocked.
+    int portal_blind_len = 8;
+    // No growth split inside a portal pocket. Off: on Default, whose rooms
+    // are pockets chained by portals, it lost 3/24 vs 12/24 (Queen 20 vs 21).
+    bool pocket_no_split = false;
 
     // Multipliers on the general engine's score terms.
     double center_rush = 1.205;
@@ -84,6 +117,19 @@ struct Profile {
     double plan_weight = 0;          // score per BFS step of progress toward the target
     double fountain_bias = 0.0;        // extra value per unit spawn rate (fast-respawning tiles)
     double enemy_side_value = 0.8256;     // value multiplier for tiles the enemy reaches first
+    // Portal pockets: tiles no spawn can walk to without crossing a portal.
+    // Vision stops at portals, so nobody sees into one from outside; until
+    // portal_scout_until an unseen pocket tile is worth this many pearls
+    // (other unseen tiles: unseen_prior, ~0.1). Queen of Spades: the opp
+    // walks into its pocket on round 8 and raids ours by r20-80, while we
+    // arrived at r60-150 and found it eaten.
+    double portal_pocket_prior = 0.5;
+    int portal_scout_until = 150;
+    // Learn each spawner on its mirror tile too (pearl beds are symmetric).
+    bool mirror_pearls = true;
+    // Whose side a tile is on: walking distance (portals included) from the
+    // spawns, not straight-line distance.
+    bool walk_sides = true;
 
     // Dead-end corridors: enter when the corridor holds at least this many
     // expected pearls, eat them, then split at the end so the child (the rear
@@ -98,6 +144,11 @@ struct Profile {
     // Turns past its own length a split child walks before it may enter a
     // dead end (tunnel rotation, main.cpp).
     int tunnel_cooldown = 3;
+    // Fountains (main.cpp): a tile seen refilling within fountain_gap rounds
+    // of being eaten is shared over sonar, and a dragon with no pearl of its
+    // own in sight walks towards the nearest one (score per step closer).
+    int fountain_gap = 4;
+    double fountain_pull = 600.0;
     double tunnel_value = 6000.0;
     // Forced towards a kelp tunnel with < 2 pearls, a len <= 4 dragon dies
     // outside instead of entering (self-play: 1/16 vs 9/16 without; off).
@@ -130,12 +181,56 @@ struct Profile {
     int feed_round = 405;
     int champ_memory_rounds = 60;
     int feed_die_dist = 3;
+    // From feed_round a dragon that sees an ally 2+ longer (6+) feeds it.
+    // Off: 102-113 over two seed sets vs without.
+    bool merge_visible = false;
+    // Crown guard (main.cpp 3b): the champion or King this long keeps out of
+    // every visible enemy head's reach. 0: off. Self-play vs the old bot
+    // 48-48, vs a 3-step-sprint opp 45-51 (the old bot 49-47), and our
+    // longest dragons died no less often.
+    int crown_guard_min_len = 0;
+    int crown_guard_reach = 3;               // tiles (a sprint of n costs n - 1)
+    double crown_guard_penalty = 30000.0;    // per head in reach (80000 adjacent)
+    // Flee (main.cpp 3b): a dragon this long (not feeding) pays
+    // flee_weight x (5 - d)^2 per visible enemy head
+    // within 4 tiles of where it would step. 0: off.
+    int flee_min_len = 8;
+    // Workers keep clear of the longest ally in sight from champ_elect_round
+    // even where the King is off.
+    bool yield_to_champion = true;
+    double flee_weight = 3000.0;  // 6000: 56-52, 3000: 60-48 vs the old bot
+    // A feeder only dies for a champion reported within this many rounds
+    // (60: as before; 15 went 50-46 vs the old bot, not adopted).
+    int feed_report_age = 60;
     double feed_pull = 6000.0;         // score per tile closer to the champion
     // Trades (hunt_target): an up-trade needs the enemy trade_up_gain longer;
     // otherwise one of our heads must be within trade_pickup_reach of the drops
     // and nearer than every other enemy head.
     int trade_up_gain = 2;
+    // Assassins (main.cpp): from assassin_from_round, a short dragon (not the
+    // King, champion or a feeder) walks to the last reported long enemy head
+    // (>= assassin_min_enemy_len visible) and trades heads with it. Losses on
+    // length had the opp end on 1-2 long dragons against our 20-40 short ones.
+    // Crown strike (main.cpp 5a): from crown_strike_round a dragon that is
+    // not our longest trades heads with the enemy's longest (>= min_len and
+    // within margin of ours), stepping or sprinting onto it or walking to it.
+    int crown_strike_round = 350;   // 0: off
+    int crown_strike_min_len = 6;
+    int crown_strike_margin = 6;
+    double crown_strike_pull = 2500.0;
+    int assassin_from_round = 250;
+    int assassin_max_len = 5;
+    int assassin_min_enemy_len = 6;
+    int assassin_min_units = 8;
+    double assassin_pull = 2500.0;   // score per tile closer to the target
+    int assassin_sighting_age = 6;   // rounds a report stays worth walking to
     int trade_pickup_reach = 3;
+    // Local superiority trades (hunt_target): with trade_edge_min_units+
+    // dragons, a head is worth trading when our heads within 4 of it outnumber
+    // theirs by 1 + trade_local_edge. 0: off. 1 vs 0 (with drop rush):
+    // 99-81, 98-80; Slithery 7-17 over both (its profile keeps it off).
+    int trade_local_edge = 1;
+    int trade_edge_min_units = 8;
     // Rooms: pearls a room must hold for a harvest that may leave its last
     // staying part behind (room.hpp entry_pearls).
     int room_harvest_min_pearls = 3;
@@ -178,6 +273,30 @@ struct Profile {
     // fired; once they were real it bled the team out (eliminated on Trophy
     // and Devil where the bot without it won). Off.
     bool kamikaze_sprint = false;
+    // Drop rush (main.cpp 2b): a pearl on a tile a dragon lay on last round is
+    // a death drop; within drop_reach steps we walk to it (score per step
+    // closer, bonus for eating it). cheji bt ate 78 trade-drop pearls a game
+    // to our 30. Drops count for drop_max_age rounds.
+    int drop_reach = 6;
+    double drop_pull = 3000.0;
+    double drop_bonus = 20000.0;
+    int drop_max_age = 12;
+    // Trade support (2c): an allied head within 2 of an enemy head is about to
+    // trade; dragons (shorter than support_max_len) within support_reach close
+    // to 2-3 tiles of that enemy head to eat the drops first.
+    double support_pull = 0.0;  // off: 94-86 with it vs 103-77 drop rush alone (Trauma 2-10)
+    int support_reach = 6;
+    int support_max_len = 8;
+    // Supported sprint trade (main.cpp 5): a <= 3 long dragon sprints 2
+    // steps onto an enemy head when the trade pays (hunt_target). Copied
+    // from cheji bt; off: 47-133 vs without (we bled length on even trades).
+    bool support_sprint_trade = false;
+    // Tempo sprints (5c): sprint without a racer when the pearls on the path
+    // pay for it (margin: pearls beyond the k - 1 it costs). Off: margin 0
+    // went 0-180 (a 3-long dragon sprinting through a pearl stays 3 and
+    // never splits: 2 splits vs 30 on Colosseum); margin 1 35-37.
+    bool tempo_sprint = false;
+    int tempo_sprint_margin = 1;
     // Denial sprints: most steps in a sprint through pearls (2 = the old
     // snatch only).
     int denial_sprint_max = 3;
@@ -426,7 +545,7 @@ public:
 
         // Short dragons are hunters, unless they are all the team has left.
         bool const hunter = ct.get_length() < active()->head_contact_min_len &&
-                            ct.get_unit_count() >= active()->kamikaze_min_units;
+                            ct.get_unit_count() >= active()->min_trade_units(round_);
         if (active()->head_contact_penalty > 0 && !hunter) {
             // (Scaling by length lost Trophy 87 rounds vs a win: keep it flat.)
             double const pen = active()->head_contact_penalty;
@@ -444,7 +563,7 @@ public:
     int target() const { return target_; }
 
     bool may_trade(Controller const& ct) const {
-        return active()->kamikaze && ct.get_unit_count() >= active()->kamikaze_min_units;
+        return active()->kamikaze && ct.get_unit_count() >= active()->min_trade_units(round_);
     }
 
     // Pearls a len-long dragon also eats on the way back out of the dead end
@@ -607,9 +726,66 @@ private:
             if (s.id == my_id_ && round_ <= 1 && head.x == s.x && head.y == s.y) file_team_ = s.team;
         }
         home_.clear();
+        away_.clear();
         for (int i = 0; i < m.num_spawns; ++i) {
             if (m.spawns[i].team == file_team_) home_.push_back({m.spawns[i].x, m.spawns[i].y});
             else away_.push_back({m.spawns[i].x, m.spawns[i].y});
+        }
+        closed_.assign(n, -1);
+        mirror_.assign(n, 0);
+        for (int t = 0; t < n; ++t) {
+            Point const q = map_.mirror(t % m.w, t / m.w);
+            mirror_[t] = map_.idx(q.x, q.y);
+        }
+        walk_from(home_, home_walk_, true);
+        walk_from(away_, away_walk_, true);
+        // Portal pockets: small regions (on foot) that a spawn reaches only
+        // through a portal. (Big ones, like Trauma's maze, get seen anyway.)
+        std::vector<Point> all = home_;
+        all.insert(all.end(), away_.begin(), away_.end());
+        std::vector<int> on_foot;
+        walk_from(all, on_foot, false);
+        pocket_id_.assign(n, -1);
+        std::vector<int> comp;
+        for (int s = 0; s < n; ++s) {
+            if (on_foot[s] < kFar || home_walk_[s] >= kFar || pocket_id_[s] != -1) continue;
+            comp.assign(1, s);
+            pocket_id_[s] = s;
+            for (std::size_t i = 0; i < comp.size(); ++i) {
+                for (int d = 0; d < 4; ++d) {
+                    int const nt = map_.next[comp[i] * 4 + d];
+                    if (nt < 0 || pocket_id_[nt] != -1 || map_.edge_type[comp[i] * 4 + d] == 2) continue;
+                    pocket_id_[nt] = s;
+                    comp.push_back(nt);
+                }
+            }
+            if (int(comp.size()) > kPocketMax)
+                for (int t : comp) pocket_id_[t] = -2;  // too big: not a pocket (but visited)
+        }
+        for (auto& f : pocket_id_) f = std::max(f, -1);
+    }
+    static constexpr int kPocketMax = 32;
+
+    // Multi-source walking distances from `src` over the move graph (through
+    // portals, or only on foot).
+    void walk_from(std::vector<Point> const& src, std::vector<int>& dist, bool portals) const {
+        dist.assign(map_.w * map_.h, kFar);
+        std::vector<int> queue;
+        for (Point const& s : src) {
+            int const t = map_.idx(s.x, s.y);
+            if (dist[t] == 0) continue;
+            dist[t] = 0;
+            queue.push_back(t);
+        }
+        for (std::size_t head = 0; head < queue.size(); ++head) {
+            int const cur = queue[head];
+            for (int d = 0; d < 4; ++d) {
+                int const nt = map_.next[cur * 4 + d];
+                if (nt < 0 || dist[nt] != kFar) continue;
+                if (!portals && map_.edge_type[cur * 4 + d] == 2) continue;
+                dist[nt] = dist[cur] + 1;
+                queue.push_back(nt);
+            }
         }
     }
 
@@ -643,6 +819,28 @@ private:
         }
     }
 
+    // A teammate found the far side of a portal bad (MSG_PORTAL_BAD): until
+    // `until`, plans do not cross onto `land` (leaving is still fine).
+    // A pocket is closed as a whole: it may have a landing per crossing
+    // direction (Queen of Spades: two).
+    void close_landing(Position land, int until) {
+        if (!map_known()) return;
+        int const t = map_.idx(land.x, land.y);
+        closed_[t] = std::max(closed_[t], until);
+        if (pocket_id_[t] < 0) return;
+        for (int u = 0; u < map_.w * map_.h; ++u)
+            if (pocket_id_[u] == pocket_id_[t]) closed_[u] = std::max(closed_[u], until);
+    }
+    // Tile in a portal pocket (see portal_pocket_prior).
+    bool portal_pocket(int x, int y) const { return map_known() && pocket_id_[map_.idx(x, y)] >= 0; }
+    // a and b are the same tile, or in the same portal pocket.
+    bool same_landing(Position a, Position b) const {
+        if (a == b) return true;
+        if (!map_known()) return false;
+        int const pa = pocket_id_[map_.idx(a.x, a.y)];
+        return pa >= 0 && pa == pocket_id_[map_.idx(b.x, b.y)];
+    }
+
   private:
     void observe(Controller const& ct) {
         enemy_heads_.clear();
@@ -659,6 +857,15 @@ private:
             bool const had = pearl_[t] && last_seen_[t] == round_ - 1;
             if (tile.has_pearl() || pt >= 0) spawner_[t] = 1;
             else if (spawner_[t] < 0) spawner_[t] = 0;
+            // The engine only accepts maps whose pearl beds are symmetric, so
+            // the mirror tile is empty too, or spawns too. A spawner is only
+            // copied into a portal pocket, where nobody can look from outside:
+            // elsewhere a never-seen mirror spawner reads as a full pearl, and
+            // the mirrors of our side lie in theirs (it drew dragons across:
+            // Default 2/12, Trophy and Schooltime 4/12 vs the bot without).
+            int const m = mirror_[t];
+            if (spawner_[m] < 0 && active()->mirror_pearls && (spawner_[t] == 0 || pocket_id_[m] >= 0))
+                spawner_[m] = spawner_[t];
             if (tile.has_pearl()) {
                 pearl_[t] = 1;
             } else {
@@ -669,6 +876,10 @@ private:
                     if (had) {
                         gap_sum_[t] += float(pt + 1);
                         gap_n_[t]++;
+                        if (active()->mirror_pearls && pocket_id_[mirror_[t]] >= 0 && gap_n_[mirror_[t]] < gap_n_[t]) {
+                            gap_sum_[mirror_[t]] += float(pt + 1);
+                            gap_n_[mirror_[t]]++;
+                        }
                         all_gap_sum_ += float(pt + 1);
                         all_gap_n_++;
                     }
@@ -702,6 +913,7 @@ private:
                 int const nt = map_.next[cur * 4 + d];
                 if (nt < 0 || dist[nt] != kFar) continue;
                 if (respect_blocked && blocked_[nt]) continue;
+                if (closed_[nt] >= round_ && map_.edge_type[cur * 4 + d] == 2) continue;
                 dist[nt] = dist[cur] + 1;
                 queue[tail++] = nt;
             }
@@ -711,7 +923,10 @@ private:
     // Expected pearls at tile t if we arrive in `eta` rounds.
     float expected(int t, int eta) const {
         if (spawner_[t] == 0) return 0.f;
-        if (spawner_[t] < 0) return unseen_prior();
+        if (spawner_[t] < 0) {
+            if (pocket_id_[t] >= 0 && round_ < active()->portal_scout_until) return float(active()->portal_pocket_prior);
+            return unseen_prior();
+        }
         if (pearl_[t]) return round_ - seen_round_[t] <= 20 ? 1.f : 0.7f;
         int const arrive = round_ + eta;
         if (spawn_due_[t] >= 0) {
@@ -773,11 +988,19 @@ private:
                 int const ad = torus(a.x, a.y, x, y);
                 if (ad + 1 < d) { v *= 0.3; break; }
             }
+            // Whose side: walking distance from the spawns, portals included
+            // (Queen of Spades: our portal's pocket lies in their half).
             if (P.enemy_side_value != 1.0 && !away_.empty()) {
-                int dh = kFar, da = kFar;
-                for (Point const& s : home_) dh = std::min(dh, torus(s.x, s.y, x, y));
-                for (Point const& s : away_) da = std::min(da, torus(s.x, s.y, x, y));
-                if (da < dh) v *= P.enemy_side_value;
+                bool theirs;
+                if (P.walk_sides) {
+                    theirs = away_walk_[t] < home_walk_[t];
+                } else {
+                    int dh = kFar, da = kFar;
+                    for (Point const& s : home_) dh = std::min(dh, torus(s.x, s.y, x, y));
+                    for (Point const& s : away_) da = std::min(da, torus(s.x, s.y, x, y));
+                    theirs = da < dh;
+                }
+                if (theirs) v *= P.enemy_side_value;
             }
             if (t == last_target_) v *= 1.15;  // stickiness against dithering
             double const score = v / (d + 3.0);
@@ -825,6 +1048,8 @@ private:
     std::vector<float> value_;
     std::vector<Position> enemy_heads_;
     std::vector<Point> home_, away_;
+    std::vector<int> home_walk_, away_walk_, closed_, mirror_;
+    std::vector<int> pocket_id_;  // portal pocket (its first tile), or -1
     int target_ = -1;
     int last_target_ = -1;
 };
