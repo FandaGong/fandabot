@@ -108,6 +108,11 @@ inline Profile default_map() {
     Profile p = known_base("default-own-half");
     strong_planner(p);
     own_side(p);
+    p.spawn_priors = true;
+    // Old stepping onto countdowns here: the smother penalty and countdown
+    // targets lost in self-play on the server map (2-2, 2-2, 1-3, harvest in rounds 100-200 down twice).
+    p.smother_penalty = 0.0;
+    p.soon_pearls = false;
     return p;
 }
 
@@ -119,6 +124,14 @@ inline Profile devil() {
     strong_planner(p);
     own_side(p);
     p.kamikaze_min_units = 6;
+    // Rush the centre for the first 75 rounds (pearls there; the planner
+    // sees nothing before it looks): ladder layouts Devil 14-4, Trophy 16-2
+    // (Default/Queen 7-11 each: not there).
+    p.center_rush = 4.0;
+    // No trade refusal: backing off enemy heads cedes the crowded centre
+    // (82-54 and 75-61 on the 17 Devil ladder layouts).
+    p.refuse_trade_weight = 0.0;
+    p.spawn_priors = true;
     return p;
 }
 
@@ -133,6 +146,8 @@ inline Profile queen_of_spades() {
     // Portal-aware distances on: with the old step the nub by the portal
     // looked like a dead end once the pocket was farmed (it lost 6/12 vs
     // 10/12 before the pocket planner).
+    // Two dragons a side: queen rules cost here (3-7 vs 4-6 without).
+    p.queen_rules = false;
     return p;
 }
 
@@ -148,6 +163,12 @@ inline Profile schooltime() {
     p.split_until_round = 300;
     // King & Hive: 5/10 vs 7/10 without it, though its longest grew 26 -> 28.
     p.king = false;
+    // Champion from 360, feeding from 380: 36-28 vs 380/405, 41-23 vs 320/340.
+    p.champ_elect_round = 360;
+    p.feed_round = 380;
+    // No contest bonus: its rooms make the middle a trap (42-22, 84-44 off).
+    p.contest_bonus = 0.0;
+    p.spawn_priors = true;
     return p;
 }
 
@@ -160,6 +181,24 @@ inline Profile trophy() {
     soft_pulls(p);
     // The cup's portal exit is blind: 7/12 vs 9/12 with the old step.
     p.portal_distances = false;
+    // Rush the centre for the first 75 rounds (pearls there; the planner
+    // sees nothing before it looks): ladder layouts Devil 14-4, Trophy 16-2
+    // (Default/Queen 7-11 each: not there).
+    p.center_rush = 4.0;
+    // Two dragons a side: a queen that hides or refuses trades is half the
+    // team (queen rules 1-11 here, 6-6 without).
+    p.queen_rules = false;
+    // No trade refusal: backing off cedes the cup (9-5 and 25-11 without it).
+    p.refuse_trade_weight = 0.0;
+    // Fountain priors with the late-arrival discount: the upper dragon farms
+    // its handle instead of walking 20 tiles to a cup the enemy holds by
+    // round 12 (19.4 v 14.0 pearls by round 50, 17-19 in games).
+    p.spawn_priors = true;
+    p.late_arrival_value = 0.1;
+    // Old stepping onto countdowns here: the smother penalty and countdown
+    // targets lost in self-play on the server map (2-2, 1-3, 0-4: it hesitates outside the cup).
+    p.smother_penalty = 0.0;
+    p.soon_pearls = false;
     return p;
 }
 
@@ -190,23 +229,99 @@ inline Profile slithery_fight() {
     strong_planner(p);
     // Local-superiority trades lost here (7-17 over two seed sets).
     p.trade_local_edge = 0;
+    // Halve the 25-long starter in the opening (cheji bt does): 17-7.
+    p.halve_split_min_len = 8;
+    // Champion from 280, feeding from 300: 91-37 vs 320/340 (which beat
+    // 360/380 41-23, 57-39). Ladder scrims: 1-16 here at 360/380, our
+    // longest 24-50 vs their 38-80.
+    p.champ_elect_round = 280;
+    p.feed_round = 300;
+    p.spawn_priors = true;
     return p;
 }
 
-// Trauma (48x24): pens and a portal maze. General settings, but it keeps the
-// old split lengths: splitting at 4 with 10+ dragons walled the extra heads
-// into the maze (2-10 vs 5/6).
+// Trauma (48x24): pens and a portal maze. General settings.
 inline Profile trauma() {
     Profile p = general_profile();
     p.name = "trauma-maze";
-    p.split_len_mid = 5;
-    p.split_len_large = 6;
+    // Split at 4 like everywhere else: 42-30 and 46-26 on the 9 ladder
+    // Trauma layouts (the old 5/6 came from a 12-game local test).
+    p.wingman = false;  // 2-10 once, 35-36 on ladder layouts: no gain
+    // Champion from 280, feeding from 300: 78-62, 86-54 vs 320/340 (which
+    // beat 360/380 42-26, 62-40).
+    p.champ_elect_round = 280;
+    p.feed_round = 300;
+    // Old stepping onto countdowns here: the smother penalty and countdown
+    // targets lost in self-play on the server map (1-3, 1-3, 0-4).
+    p.smother_penalty = 0.0;
+    p.soon_pearls = false;
+    return p;
+}
+
+// Prisoners Dilemma (32x16): general settings plus the planner (and so the
+// contest bonus). Ladder layouts: 22-14 at plan_weight 900 and at 450 (the
+// planner on Autarky/Portals/Trauma was even or worse).
+inline Profile prisoners_dilemma() {
+    Profile p = general_profile();
+    p.name = "prisoners-general";
+    // Server map (2026-10-02; a stale dilemma.map had shadowed this entry in
+    // map_db, so the game ran unidentified): against that, identified with
+    // general settings 10-0, with the planner and priors 7-3.
+    // Old stepping onto countdowns: 5-5 against the smother penalty, harvest
+    // a little higher late (the lane's every-round tiles sit in dead ends).
+    p.smother_penalty = 0.0;
+    p.soon_pearls = false;
+    return p;
+}
+
+// The maps added to the ladder on 2026-10-02 (server files, 42 games each
+// way against the same bot without): general settings plus the spawn table
+// (25-17; Weakhold 1-5, so it keeps the plain general profile)...
+// Stripes (24x12): two 2-long dragons a side. A queen that hides is half
+// the team: with queen rules off 12-0 against them on (final total 55 v 0);
+// the ladder losses here were eliminations at 2 units against 9 by round 50.
+inline Profile stripes() {
+    Profile p = general_profile();
+    p.name = "stripes-no-queen";
+    p.spawn_priors = true;
+    p.queen_rules = false;
+    return p;
+}
+inline Profile ladder_new() {
+    Profile p = general_profile();
+    p.name = "ladder-new";
+    p.spawn_priors = true;
+    return p;
+}
+
+// ...and the planner on the two big ones (Around UNSW 5-1, Islands 5-1 with
+// half as many dragons again by round 100; Maze 1-5 and Australia 2-4 with it).
+inline Profile ladder_new_planner() {
+    Profile p = ladder_new();
+    p.name = "ladder-new-planner";
+    p.plan_weight = 450.0;
+    return p;
+}
+
+// Portals (32x16): general settings, champion grown earlier. Ladder: lost
+// 4/4 on length (ours 22-33 vs 37-61); 320/340 won 40-14 on its layouts,
+// 280/300 beat 320/340 121-39 (40 layouts), 240/260 beat 280/300 104-56.
+inline Profile portals() {
+    Profile p = general_profile();
+    p.name = "portals-early-champion";
+    p.champ_elect_round = 240;
+    p.feed_round = 260;
+    // Free-step eating loses here (14-34 alone; the game is the long champion).
+    p.free_sprint = false;
+    p.spawn_priors = true;
+    // No trade refusal: 13-1 and 25-11 without it (faithful ladder pool).
+    p.refuse_trade_weight = 0.0;
     return p;
 }
 
 }  // namespace profiles
 
-// Stronghold, Autarky and Prisoners Dilemma have no profile any more
+// Stronghold and Autarky have no profile any more (Prisoners Dilemma is back: planner)
 // (Big Empty keeps only its swarm settings): theirs were tuned to the original pearl layouts, and on
 // pearl-timing variants (tools/pearl_variants.py) plus the original maps the
 // general settings beat them (32 games each, general first): Autarky 20-4,
@@ -227,6 +342,14 @@ inline Profile const* profile_for(char const* key) {
         {"big_empty", profiles::big_empty},
         {"slithery_fight", profiles::slithery_fight},
         {"trauma", profiles::trauma},
+        {"portals", profiles::portals},
+        {"prisoners_dilemma", profiles::prisoners_dilemma},
+        {"stripes", profiles::stripes},
+        {"tower_defense", profiles::ladder_new},
+        {"maze", profiles::ladder_new},
+        {"australia", profiles::ladder_new},
+        {"around_unsw", profiles::ladder_new_planner},
+        {"islands", profiles::ladder_new_planner},
     };
     constexpr std::size_t n = sizeof(table) / sizeof(table[0]);
     static Profile cache[n];

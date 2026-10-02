@@ -60,3 +60,25 @@ Stop upon hitting kelp or any dragon body/head (or afterWidth+Heighttiles).
 Total Internal Refraction: Firing a sonar into your own body causes it to travel down the spine and exit through your tail, pointing in the direction your tail is facing.
 Reception: Delivered at the start of the recipient's next turn. Can be intercepted by allies or enemies with no sender ID attached.
 Echoes: The sender receives categorical counts of what its beams struck on the following turn (kelp, ally, ally_head, enemy, enemy_head).
+
+
+The ✨ Slay Queen✨  Update
+After reviewing expedition data, it turns out that not all dragons are equal - some dragons are queens!
+
+  
+Dragons with id 0 and 1 are the queens of their respective teams.
+After 500 rounds, the team with the longer queen wins (dead queen = length 0).
+Tie: longest dragon wins.
+Still a tie: total dragon length wins.
+
+Additionally, dragons seem to be much more energy efficient than previously believed. 
+
+Before, each dragon gets 1 free move before 'sprinting' consumes a dragon's length.
+It turns out that each dragon can move ceil(length / 4) times for free, before 'sprinting' consumes a dragon's length!
+
+One smells blood in the depths of the ocean floor...
+
+ELO changes
+We have reset all ratings as we migrate to a new elo system! Learn more by reading our docs
+This ELO system essentially differentiates your bot's strength on each map, and is significantly more predictive than the previous system
+Furthermore, we implemented continuous autoscrims; where each team will get 3 matches over the course of an hour.
