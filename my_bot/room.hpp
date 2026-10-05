@@ -38,6 +38,11 @@ using unswbc::Tile;
 constexpr int MAX_N = chamber::CHAMBER_MAX + 1;  // room tiles plus the door
 constexpr int OUTSIDE = -1;
 constexpr int SEARCH_BUDGET = 20000;             // nodes per proof
+// All proofs of one turn together: the nested ones (a split, then the part
+// that stays, then its split) each had their own budget and multiplied to the
+// judge's CPU limit (two 5-long dragons died of it on Trauma on the ladder).
+constexpr long TURN_BUDGET = 60000;   // about 30M of the 100M (a full single proof costs ~14M)
+inline long g_turn_nodes = 0;
 constexpr int DOOR_MARGIN = 6;                   // extra rounds the door may be blocked by a passer-by
 
 struct Model {
@@ -197,7 +202,7 @@ struct Search {
 
     // Most steps this body can keep moving (up to cap), door or not.
     int survive(State const& s, int cap) {
-        if (s.step >= cap || ++nodes > SEARCH_BUDGET) return s.step;
+        if (s.step >= cap || ++nodes > SEARCH_BUDGET || ++g_turn_nodes > TURN_BUDGET) return s.step;
         int const head = s.body[0];
         if (head == m.n) return cap;  // out: it lives
         uint32_t const occupied = s.occ(m.n) | m.danger | extra_block;
@@ -218,7 +223,7 @@ struct Search {
 
     // Steps for the head to reach the door, or -1.
     int run(State const& s) {
-        if (++nodes > SEARCH_BUDGET) return -1;
+        if (++nodes > SEARCH_BUDGET || ++g_turn_nodes > TURN_BUDGET) return -1;
         int const head = s.body[0];
         if (head == m.n) return 0;
         uint64_t const key = (uint64_t(s.occ(m.n)) << 24) | (uint64_t(head & 0xFF) << 16) |
@@ -357,7 +362,7 @@ inline bool escape_or_split(Controller const& ct, Model const& m, detail::State 
     std::unordered_set<uint64_t> seen;
     int nodes = 0;
     auto dfs = [&](auto&& self, detail::State const& st) -> bool {
-        if (++nodes > budget) return false;
+        if (++nodes > budget || ++g_turn_nodes > TURN_BUDGET) return false;
         int const head = st.body[0];
         if (head == m.n) return true;
         if (depth > 0 && st.len >= 4 && split_then_out(ct, m, st, depth, sacrifice)) return true;
@@ -425,6 +430,7 @@ bool find_room(Controller const& ct, World const& world, Position head, Model& m
 // prove its way out of. NONE: not in such a room (or no proof at all).
 template <class World>
 Decision plan(Controller const& ct, World const& world, Position const* body, int traced, int len) {
+    g_turn_nodes = 0;
     Decision r;
     Model m;
     if (!find_room(ct, world, body[0], m)) return r;

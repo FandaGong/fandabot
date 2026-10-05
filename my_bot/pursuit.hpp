@@ -43,6 +43,7 @@ struct Config {
     bool first_portals = false; // the first turn may cross a portal (its far side is out of sight)
     int min_enemy_len = 4;      // an enemy is taken to be at least this long (its tail may be out of sight)
     int max_burst = 3;
+    int burst_bonus = 0;        // steps past the paid burst a hunter may have (a pearl on its way)
     int field_radius = 14;      // tiles an enemy head's reach is followed
     int room_cap = 24;          // tiles counted at a line's end
     double w_caught[3] = {1.0e6, 4.0e5, 1.5e5};  // an enemy can be on our head after turn 1, 2, 3
@@ -58,6 +59,16 @@ struct Config {
     double w_trap = 4000.0;     // ...loses this per tile short
     std::vector<uint8_t> const* exits = nullptr;    // open (not kelp, not portal) sides per tile, if known
     double w_narrow = 0.0;      // a line ending in a one-wide corridor (two exits or fewer: our own body shuts one)
+    // A line ending near our own heads (they block hunters and trade with
+    // them): this much per tile closer than friend_radius to the nearest.
+    double w_friend = 0.0;
+    bool room_vs_len = false;   // a line ending with room < our length + 2 counts as boxed
+    // Leash: a line ending further than leash steps (walking) from home loses
+    // w_leash per step beyond (home: distance per tile, FAR where unknown).
+    std::vector<int16_t> const* home = nullptr;
+    int leash = 0;
+    double w_leash = 0.0;
+    int friend_radius = 6;
 };
 
 struct Result {
@@ -84,6 +95,7 @@ struct Flight {
     std::vector<uint8_t> occ;       // our segments per tile
     std::vector<uint8_t> pearl;
     std::vector<uint8_t> ally_next; // tiles an allied head may step onto next round
+    std::vector<Position> friends;  // allied heads in sight
     std::vector<int16_t> enemy_t;   // enemy turns to stand there
     std::vector<int16_t> enemy_d;   // steps from the nearest threat
     std::vector<int16_t> dist;      // scratch
@@ -128,7 +140,7 @@ struct Flight {
     void spread(Threat const& th) {
         int const elen = std::max(th.len, cfg.min_enemy_len);
         int const speed = (elen + 3) / 4;
-        int const burst = std::clamp(elen - 2, 0, cfg.max_burst);
+        int const burst = std::clamp(elen - 2 + cfg.burst_bonus, 0, cfg.max_burst);
         int const src = idx(th.pos);
         queue.clear();
         dist[src] = 0;
@@ -177,8 +189,27 @@ struct Flight {
         for (int u : queue) dist[u] = FAR;
         v += cfg.w_room * std::min(room, cfg.room_cap);
         if (room < 3) v -= cfg.w_boxed * 0.5;
+        // Too little room to hold our body: a coil, then death (a 6-long queen
+        // fled into a 7-tile pocket on Australia; a 7-long King into an 8-tile
+        // U on Trauma). Was only "boxed" under 3 tiles.
+        else if (cfg.room_vs_len && room < std::min(len + 2, cfg.room_cap)) v -= cfg.w_boxed * 0.5;
         if (cfg.pockets) v -= cfg.w_trap * std::max(0, cfg.trap_size - (*cfg.pockets)[head]);
         if (cfg.exits && (*cfg.exits)[head] <= 2) v -= cfg.w_narrow;
+        if (cfg.home && cfg.w_leash > 0) {
+            int const hd = (*cfg.home)[static_cast<std::size_t>(head)];
+            if (hd > cfg.leash) v -= cfg.w_leash * (std::min<int>(hd, 60) - cfg.leash);
+        }
+        if (cfg.w_friend > 0 && !friends.empty()) {
+            Position const at = pos(head);
+            int nearest = cfg.friend_radius;
+            for (Position const& f : friends) {
+                int dx = std::abs(f.x - at.x), dy = std::abs(f.y - at.y);
+                dx = std::min(dx, w - dx);
+                dy = std::min(dy, h - dy);
+                nearest = std::min(nearest, dx + dy);
+            }
+            v += cfg.w_friend * (cfg.friend_radius - nearest);
+        }
         leaf_done[head] = 1;
         leaf_memo[head] = v;
         return v;
@@ -245,6 +276,7 @@ Result flee(World const& world, int w, int h, std::vector<Position> const& body,
     detail::Flight<World> s(world, cfg, w, h);
     for (Position const& p : blocked) s.other[s.idx(p)] = 1;
     for (Position const& p : pearls) s.pearl[s.idx(p)] = 1;
+    s.friends = ally_heads;
     for (Position const& a : ally_heads) {
         for (int d = 0; d < 4; ++d) {
             int const v = s.step(s.idx(a), d);

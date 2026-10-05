@@ -53,6 +53,19 @@ inline Profile known_base(char const* name) {
 
 // Building blocks that won on several maps.
 inline void strong_planner(Profile& p) { p.plan_weight = 900.0; }
+// Pocket appetite: dead ends and rooms for 2 pearls (1 for a dragon of 3 or
+// less) instead of 3, harpoons for 2, tunnel pearls worth twice as much.
+// Against v135 over two 17-map seed sets: Trauma 11-1, Schooltime 9-3,
+// Islands 9-3; Portals 1-11 (2x2 portal rooms) and Slithery 4-8, so per map.
+// Confirmed on 16 more games each: Trauma 12-4, Islands 10-6; Schooltime
+// 5-11 (14-14 in all, left out).
+inline void pocket_appetite(Profile& p) {
+    p.tunnel_min_pearls = 2;
+    p.tunnel_min_pearls_short = 1;
+    p.harpoon_min_pearls = 2;
+    p.room_harvest_min_pearls = 2;
+    p.tunnel_value = 12000.0;
+}
 
 // Value fast-respawning tiles and harvest one-wide dead ends that hold them.
 inline void fountain_harvest(Profile& p) {
@@ -70,36 +83,6 @@ inline void soft_pulls(Profile& p) {
 
 // Prefer pearls on our side of the map (closer to our spawns than theirs).
 inline void own_side(Profile& p) { p.enemy_side_value = 0.6; }
-
-// Arena (11x11): one dragon each, three tiles apart and facing each other on
-// a walled board where every interior tile respawns every 8-20 rounds. The
-// original bot trades heads on round 1 for a draw. Keep the last dragon out
-// of head contact, keep the centre pull and evasion split (both helped here,
-// unlike elsewhere) and let the strong planner farm. 16/16 in testing.
-inline Profile arena() {
-    Profile p = known_base("arena-duel");
-    strong_planner(p);
-    p.center_rush = 1.0;
-    p.evasion_split = true;
-    return p;
-}
-
-// Colosseum (16x16): one dragon each, spawned two tiles apart across the
-// wrapped corner. The walled 10x10 centre respawns 2.5x faster than the
-// outside and is entered through gaps and four portals.
-inline Profile colosseum() {
-    Profile p = known_base("colosseum-centre");
-    fountain_harvest(p);
-    return p;
-}
-
-// Default Small (16x16): two dragons each. The only good spawners sit inside
-// L-shaped kelp pockets, which the planner now knows about from turn one.
-inline Profile default_small() {
-    Profile p = known_base("default-small-pockets");
-    fountain_harvest(p);
-    return p;
-}
 
 // Default (32x32): four dragons each along the top/bottom rows, which touch
 // through the wrap. Pearls are scarce (1.6 per round over the whole board),
@@ -202,22 +185,6 @@ inline Profile trophy() {
     return p;
 }
 
-// Big Empty (64x64): an open board, so the swarm's size decides the total-
-// length tiebreak (longest dragons tie ~36; lost 462 vs 968 total with half
-// the dragons on the general caps). Only the swarm settings are kept: the
-// old profile's pearl-driven parts (fountain harvest, soft pulls) lost to the
-// general settings on pearl-timing variants.
-inline Profile big_empty() {
-    Profile p = general_profile();
-    p.name = "big-empty-swarm";
-    p.max_units = 56;
-    p.split_len_mid = 5;
-    p.split_len_large = 6;
-    p.split_until_round = 340;
-    p.king = false;
-    return p;
-}
-
 // Slithery Fight (63x27): long snaking kelp walls, two portal pairs at the
 // edges. Until map_db.hpp was regenerated the map was never identified (its
 // entry was missing from kMaps), so dragons played blind on the general
@@ -237,6 +204,11 @@ inline Profile slithery_fight() {
     p.champ_elect_round = 280;
     p.feed_round = 300;
     p.spawn_priors = true;
+    // The 26-long starter queen is a prisoner (legacy play) only until it has
+    // shed to 10: then the nest. Ladder v lower teams 1-9 here (the queen,
+    // 7-10 long as a worker, boxed in our crowd); local v v131 31-17, queen
+    // alive 32 v 11 of 48.
+    p.prisoner_release_len = 10;
     return p;
 }
 
@@ -255,6 +227,11 @@ inline Profile trauma() {
     // targets lost in self-play on the server map (1-3, 1-3, 0-4).
     p.smother_penalty = 0.0;
     p.soon_pearls = false;
+    // Crown at 350 (from 3 long) was tried after v129 lost 0-5 here to the
+    // top three on queen length (ours 4-22 v 30-49): self-play 24-20, but on
+    // the server the roaming queen coiled into kelp strips and died boxed
+    // in 2 of 3 games (r373, r392). Kept at the general 430.
+    pocket_appetite(p);
     return p;
 }
 
@@ -264,6 +241,10 @@ inline Profile trauma() {
 inline Profile prisoners_dilemma() {
     Profile p = general_profile();
     p.name = "prisoners-general";
+    // The lanes' dead ends are a treadmill (in 2 long, eat 2, split 2, the
+    // parent dies): only with 4 pearls in them. 11-9, queen alive 11 v 9.
+    p.tunnel_min_pearls = 4;
+    p.tunnel_min_pearls_short = 4;
     // Server map (2026-10-02; a stale dilemma.map had shadowed this entry in
     // map_db, so the game ran unidentified): against that, identified with
     // general settings 10-0, with the planner and priors 7-3.
@@ -296,10 +277,32 @@ inline Profile ladder_new() {
 
 // ...and the planner on the two big ones (Around UNSW 5-1, Islands 5-1 with
 // half as many dragons again by round 100; Maze 1-5 and Australia 2-4 with it).
+// Planner on: Around UNSW and Islands 5-1 each, Australia 8-2.
+// Not on Tower Defense (4-6), nor priors on Autarky (3-7, total length 56 v
+// 132), nor either on weakhold (1-9): measured with the engine's own final
+// lengths (the first runs used a body tracker that drifts through portals).
+inline Profile islands();
+// Tower Defense: two 2-long dragons in spiral boxes 40 steps from the rich
+// centre column. With the excursion (rich_pull, walking the real way out)
+// we reach the centre in 8/8 local games (before: one side never left in
+// 7 of 15 server games); 6-0 and 6-0 v v139.
+inline Profile tower_defense() {
+    Profile p = ladder_new();
+    p.name = "tower-defense-excursion";
+    p.rich_pull = 3000.0;
+    return p;
+}
 inline Profile ladder_new_planner() {
     Profile p = ladder_new();
     p.name = "ladder-new-planner";
     p.plan_weight = 450.0;
+    return p;
+}
+
+inline Profile islands() {
+    Profile p = ladder_new_planner();
+    p.name = "islands-pockets";
+    pocket_appetite(p);
     return p;
 }
 
@@ -316,6 +319,17 @@ inline Profile portals() {
     p.spawn_priors = true;
     // No trade refusal: 13-1 and 25-11 without it (faithful ladder pool).
     p.refuse_trade_weight = 0.0;
+    // Every spawner here lies in a 2x2 room behind a portal. The planner
+    // walks the remembered map into them and long dragons thread them too
+    // (blind length off; the sonar probe checks the landing): final longest
+    // 43 v 34 and 8-4 against neither. Before, our champion ate 3-4 pearls
+    // per 25 rounds late on while horse's ate 20-30.
+    // The champion eats with its free steps (final longest 48 v 39).
+    p.free_sprint_champion = true;
+    p.plan_weight = 900.0;
+    p.portal_blind_len = 999;
+    // Free travel raced into the 2x2 portal rooms: 2-4 and 0-6 v v140.
+    p.free_travel = false;
     return p;
 }
 
@@ -331,25 +345,21 @@ inline Profile portals() {
 inline Profile const* profile_for(char const* key) {
     struct Entry { char const* key; Profile (*make)(); };
     static Entry const table[] = {
-        {"arena", profiles::arena},
-        {"colosseum", profiles::colosseum},
-        {"default_small", profiles::default_small},
         {"default", profiles::default_map},
         {"devil", profiles::devil},
         {"queen_of_spades", profiles::queen_of_spades},
         {"schooltime", profiles::schooltime},
         {"trophy", profiles::trophy},
-        {"big_empty", profiles::big_empty},
         {"slithery_fight", profiles::slithery_fight},
         {"trauma", profiles::trauma},
         {"portals", profiles::portals},
         {"prisoners_dilemma", profiles::prisoners_dilemma},
         {"stripes", profiles::stripes},
-        {"tower_defense", profiles::ladder_new},
+        {"tower_defense", profiles::tower_defense},
         {"maze", profiles::ladder_new},
-        {"australia", profiles::ladder_new},
+        {"australia", profiles::ladder_new_planner},
         {"around_unsw", profiles::ladder_new_planner},
-        {"islands", profiles::ladder_new_planner},
+        {"islands", profiles::islands},
     };
     constexpr std::size_t n = sizeof(table) / sizeof(table[0]);
     static Profile cache[n];

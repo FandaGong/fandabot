@@ -106,13 +106,11 @@ struct Profile {
     bool portal_locks = true;
     // Bad portals (main.cpp): the first dragon through a portal warns the
     // team off it when the far side is barren or an enemy head waits there.
+    bool portal_probe = true;        // step through a portal only after a clear sonar echo from that edge
     bool portal_warnings = true;
     // Dragons this long don't count an unseen portal as a way out (space
     // check and exits): the far side may be blocked.
-    int portal_blind_len = 8;
-    // No growth split inside a portal pocket. Off: on Default, whose rooms
-    // are pockets chained by portals, it lost 3/24 vs 12/24 (Queen 20 vs 21).
-    bool pocket_no_split = false;
+    int portal_blind_len = 999;  // was 8: with the sonar probe long dragons through portals 35-25, final longest 42.6 v 37.3
     // Ladder Default (cheji bt, 690006): 3-6 of ours sat in the 30-tile
     // portal box top-left r25-60 (children born inside stayed), eating 14
     // pearls by r100 to their 90 in the centre. A pocket is left to its
@@ -169,15 +167,24 @@ struct Profile {
     // Turns past its own length a split child walks before it may enter a
     // dead end (tunnel rotation, main.cpp).
     int tunnel_cooldown = 3;
+    // Proven trench (main.cpp, dead-end entry): the fresh-child ban is waived for
+    // a dead end that has shown this many spawns to this dragon, or has this
+    // many tiles stocked or counting down (0: that test is off).
+    // 16 Autarky games v v144: trench pearls 336 v 136 a game, entries 110 v
+    // 43, 13-3 (Autarky-only tunnel_cooldown 0 gave 228 v 162); all ladder
+    // maps 69-63, Trauma's L harvest unchanged. The spawner test does the
+    // work: a child is a new process with no memory, and watching 2 spawns
+    // takes longer than the ban lasts (events alone changed no game).
+    int trench_good_events = 2;
+    int trench_good_spawners = 3;
+    int trench_return_after = 0;     // rounds out of sight before a proven trench is a target again (0 = off)
+    bool trench_return_always = false; // ...even with other pearls to go for (it competes on distance)
     // Fountains (main.cpp): a tile seen refilling within fountain_gap rounds
     // of being eaten is shared over sonar, and a dragon with no pearl of its
     // own in sight walks towards the nearest one (score per step closer).
     int fountain_gap = 4;
     double fountain_pull = 600.0;
     double tunnel_value = 6000.0;
-    // Forced towards a kelp tunnel with < 2 pearls, a len <= 4 dragon dies
-    // outside instead of entering (self-play: 1/16 vs 9/16 without; off).
-    bool tunnel_die_outside = false;
     // Rooms (room.hpp): enter one-door rooms only with a proven way out and
     // farm them (off: rooms are left to the old space rules), and the score
     // per pearl for entering a safe room.
@@ -211,14 +218,8 @@ struct Profile {
     // queen_grow_round, flees enemy heads (flee_weight x queen_flee_mult),
     // never trades or sheds its head; the others strike the enemy queen.
     bool queen_rules = true;
-    int queen_grow_round = 0;    // -1: from the map's champ_elect_round (0: the queen never splits)
     double queen_flee_mult = 3.0;
     bool queen_strike = true;
-    int queen_guard_max_len = 0;     // guards and escorts are short dragons (0: no guard strike)
-    // Ladder vs top 3: 6/30 with escorts + guard strike (v109) vs 10/30 without (v107, v108): off.
-    double queen_escort_weight = 0.0;     // the two nearest hold queen_escort_dist from her (0 = off)
-    int queen_escort_dist = 4;
-    int queen_escort_min_units = 6;
     int queen_guard_reach = 4;       // enemy heads this near our queen are hunted by whoever sees both
     int queen_escape_reach = 6;      // an enemy head this near: the queen runs with its free steps (0 = off)
     int queen_len_cap = 5;           // before queen_cap_until the queen drops its tail past this + 4 (0 = off)
@@ -226,7 +227,16 @@ struct Profile {
     int queen_late_cap = 5;          // ...and past this + 4 afterwards (12: a 10-long queen shut itself in a Maze nook)
     int queen_final_round = 455;     // from here no cap: with both queens alive the longer one wins (lost 6 v 8 and 3 v 12)
     int queen_cap_slack = 2;         // the tail is dropped at cap + slack
-    bool queen_feed = false;         // feeders walk to the queen (they boxed it in: off)
+    // Crowned queen (main.cpp 2b): from this round the queen is the champion
+    // itself and the team feeds it (-1: the map's champ_elect_round, 0: never,
+    // the nest to the end). Self-play v the build without, 48 games on 12
+    // maps: from the election round 18-30 (queen alive 17 v 31: too long
+    // exposed), from 430 25-23, from 430 with the minimum length 26-22, the
+    // queen alive 24 v 25 and 8.1 v 3.2 long on average (15-45 in a third).
+    int queen_crown_round = 430;
+    int queen_seek_from = 0;         // from here dragons that cannot hear her walk to her last place / spawn and feed her (0 = off); v v135: 350 44-58, feed_round 46-56, 450 47-55 (55-47 v H4)
+    int queen_feed_from = 0; // the team feeds the queen (nest, uncapped) from this round (0: from the crown). Mostly inert while her beacon rarely reaches the team (beacon_every_turn 0); with the beacon on, 0 is better
+    int queen_crown_min_len = 5;     // shorter: it keeps to the nest (uncapped, fed) until it has grown
     int queen_yield_reach = 3;       // the others keep this far from our queen's head
     double queen_yield_penalty = 40000.0;
     int queen_alert_reach = 9;       // the nest keeps this far from the last enemy the team reported
@@ -236,22 +246,18 @@ struct Profile {
     // (the only maps where a free 4-long queen starts).
     bool queen_open_split = true;    // a 4-long queen splits 2 + 2 on round 0
     // 5r: dragons this long run from enemy heads with the flight search (0 = off).
+    // Reach rule (main.cpp): a dragon this long never ends its turn where a
+    // visible enemy head can step onto it next turn (0 = off).
+    int reach_min_len = 6;
+    int reach_cap = 6;
+    bool reach_flee = true;          // already in reach: the escape search runs for any length under the rule
+    int reach_flee_paid = 2;         // segments it may pay to get clear
     int long_flee_min_len = 12;      // top 3: rams on our 12+ dragons 21 -> 15 per 30 games (8 with margin 2 lost 64-76 locally)
     int long_flee_margin = 2;        // an enemy head can stand on ours within this many turns
     int long_flee_turns = 3;
     double long_flee_pearl = 4000.0; // per pearl eaten on the way out
     int long_flee_memory = 2;        // rounds a sighting counts
     // 5c: the sprint search's depth and node budget (free steps grow with length).
-    // 5h: a dragon with 3+ free steps walks pearl to pearl through them
-    // (hoover_min pearls or more; 0 = off), up to hoover_steps steps.
-    // 5i: with nothing to eat this turn, a dragon of run_min_len+ takes up to
-    // run_steps free steps towards the nearest known pearl (0 = off).
-    int run_steps = 0;
-    int run_min_len = 5;
-    int run_reach = 40;              // steps the pearl field is followed
-    int run_stale = 40;              // with no pearl known: ground not seen for this many rounds
-    int hoover_min = 0;
-    int hoover_steps = 12;
     int sprint_search_depth = 5;
     int sprint_search_nodes = 3000;
     // Flight search (pursuit.hpp): with an enemy head able to reach the queen
@@ -261,7 +267,6 @@ struct Profile {
     int queen_search_turns = 3;
     int queen_search_margin = 4;
     int queen_search_memory = 4;     // rounds a sighting stays a threat
-    int queen_search_paid = 0;       // segments the first turn may pay to get away (2: it shrank to 3 and was caught)
     double queen_look_weight = 1.0;  // the nest adds each step's three-turn value (0 = off)
     // Pockets of the known map (pursuit::enclosure): the queen keeps out of
     // regions with one door and fewer than queen_trap_size tiles.
@@ -272,16 +277,9 @@ struct Profile {
     int enemy_memory = 12;           // rounds an enemy head is remembered
     // Hunt paths: assassins and crown strikers walk the real way to their
     // target (through portals, round kelp) and follow a report hunt_memory
-    // rounds; queen_hunt_units > 0: with that many dragons, short ones walk
-    // to the enemy queen the team last reported, from any round.
+    // rounds.
     bool hunt_paths = true;
     int hunt_memory = 6;             // 20 lost Slithery 10-18 to v108 (stale reports drew every assassin); 6: 16-12
-    int queen_hunt_units = 0;
-    // Endgame assassins: from feed_round a short dragon that knows where the
-    // enemy's long dragon is, endgame_strike_ratio times nearer than our
-    // champion, strikes it instead of feeding.
-    bool endgame_strike = false;     // 65-67 vs without (132 games): no gain measured
-    int endgame_strike_ratio = 2;
     // Spawn priors (map_priors.hpp): which tiles spawn, and how fast, on each
     // ladder map. The planner values unseen tiles by them, and ground that
     // never spawns counts as seen and barren from round 0.
@@ -293,43 +291,17 @@ struct Profile {
     // of Spades and Autarky (even).
     bool spawn_priors = false;
     bool map_dead_ends = false;      // steps deeper into a dead-end branch of the known map count as a cul-de-sac
-    // Restless: a dragon that has not grown for restless_after rounds scouts
-    // (frontier) and its planner values ground unseen for restless_stale
-    // rounds restless_boost times over (0 = off). Against calc five of ours
-    // sat in one Schooltime room for 30 rounds eating nothing.
-    // Rally: on a known map every dragon knows one open tile deep in our
-    // half without being told. From the champion election only a dragon
-    // within rally_radius steps of it may crown itself; the others walk
-    // there, and the champion keeps to it. One champion, where the feeders
-    // can find it: against the top three our final longest had eaten 3-10
-    // of our drops, theirs 19-34 (ours went to local champions that later
-    // died into the next one, halving each time).
     // Feeders within feed_leave_radius of the champion do not eat (0 = off).
     int feed_leave_radius = 8;       // 77-63 and 74-66 vs without; final longest 21.6 v 19.7
     double feed_leave_penalty = 15000.0;
-    bool rally = false;
-    int rally_radius = 10;
-    double rally_pull = 1500.0;
-    int restless_after = 0;
-    int restless_stale = 30;
-    double restless_boost = 4.0;
-    bool frontier_scout = false;     // with no pearl of ours in sight, walk to the nearest ground not seen for 60 rounds
     double late_arrival_value = 1.0;  // planner value of ground an enemy starter reaches late_arrival_margin sooner (1 = off)
     int late_arrival_until = 40;
     int late_arrival_margin = 3;
     int prior_window = 40;
     int prior_hot = 6;               // rate x4 per 100 rounds from which a tile is preloaded as a spawner
     int queen_nest_max_start = 10;   // a queen that starts longer is a prisoner: legacy play
+    int prisoner_release_len = 0;    // ...until it is this short (0 = never)
     bool queen_yield = true;         // the others keep 2 clear of our queen's head, all game
-    // Crowd quota (main.cpp, before 6): a dragon with crowd_quota older
-    // heads of ours within crowd_radius leaves for ground it has not seen
-    // lately (0 = off).
-    int crowd_quota = 0;
-    double safe_liberty_penalty = 0.0;  // a step with no onward tile clear of every other head (0 = off)
-    int crowd_radius = 4;
-    double crowd_frontier_mult = 5.0;
-    double crowd_pearl_mult = 0.3;
-    double crowd_fan_mult = 3.0;
     // Countdowns in sight: a spawn fails under a body, so a step onto a tile
     // due within our length costs smother_penalty (0: the old +15000 for a
     // countdown of 1); a tile due by the time we reach it is a pearl target.
@@ -337,35 +309,141 @@ struct Profile {
     int smother_max = 8;
     bool soon_pearls = true;
     int soon_max = 6;
-    bool queen_berth = true;         // ...and never step onto a tile beside it (hard rule, feeders too)
-    double queen_crowd_weight = 0.0;     // nest: per body part of ours within 3 of the step
-    double queen_long_ally_weight = 0.0;  // nest: per part within 3 of an ally with 6+ parts in sight
+    int soon_wait = 3;              // a tile due this many rounds after we could reach it is still a target (we wait beside it)
+    bool queen_berth = true;        // ...and never step onto a tile beside it (hard rule, feeders too)
+    // Her flight and reach rule allow every hunter queen_reach_bonus steps
+    // more (a pearl on its way) and up to queen_max_burst paid steps (was 3:
+    // an 8-long killed ours from 8 steps). V the hunter sparring bot H4
+    // 28-20 (v126 22-26), our queen rammed 11 v 13 times.
+    int queen_reach_bonus = 1;
+    int queen_max_burst = 8;
     int queen_stall_round = 470;     // from here a boxed queen sheds 2 a turn to outlast the clock
-    double queen_open_weight = 0.0;  // score per free tile within two steps of the queen's move
     // The queen keeps to ground far (walking) from the enemy's spawns:
     // score per step of distance, up to queen_home_cap steps.
     double queen_home_pull = 400.0;
     int queen_home_cap = 30;
+
+    // Enemy intel (MSG_ENEMY_INTEL): every enemy head we see goes out by
+    // sonar with its id, place and length (exact when all of it was in
+    // sight); teammates keep the longest estimate per id, so a dragon that
+    // sees only a head knows how long the body behind it is.
+    // Timed space: the safety flood fill counts a body tile as open once the
+    // segment will have left by the time we get there (was: every body a wall).
+    // 1: everywhere (46-56 v v136: dragons crowd into tight spots), 2: only
+    // to choose the step when every move was refused, 0: off.
+    int timed_space = 2;
+    // Walk lookahead: moves searched ahead for a way on from each step (0: off).
+    // A step with none is refused when another step has one; between two
+    // short walks each move of difference costs walk_short_penalty.
+    int walk_lookahead = 8;
+    double walk_short_penalty = 20000.0;
+    // A growth split needs this long a walk on for the child (0: off).
+    int split_child_walk = 0;
+    // The crown beacon goes out on every turn, not only turns that reach the
+    // general move; our queen's reports are relayed up to queen_max_hops.
+    // 2: every dragon sends it on every turn (v137: 24-78 v the top three
+    // against ~31% before, though 114-90 v v136 locally); 1: only the queen
+    // herself on every turn (her nest and flight turns end early); 0: off.
+    // Server v the top three (51 games each): v136 17 and 16 wins; mode 2 (v137) 11 and 13; mode 1 (v138) 9.
+    int beacon_every_turn = 2;
+    bool default_info_beam = false;  // ...and without a beacon, pearls / the last enemy on turns ending early (48-54 v v137)
+    int queen_max_hops = 12;
+    // Hearing the queen is not obeying her: her reports get their own record,
+    // the longest other dragon still crowns itself (standby champion) and
+    // the team feeds the queen while she is heard of within queen_alive_age,
+    // the champion only once she is gone.
+    bool split_champion = true;
+    int queen_alive_age = 30;
+    // 10 alone 51-51 v v141; with the leash 58-44.
+    int standby_min_len = 10;         // with the queen heard, only a dragon this long stands as champion (the rest feed her)
+    bool enemy_intel = true;
+    int intel_memory = 25;           // rounds a length estimate is trusted
+    bool intel_trust_sight = true;   // an enemy wholly in view keeps the length we see
+    int intel_len_age = 3;           // rounds a longer length from an earlier sighting outlives a partial one
+    // Trade strike (5t): land on any enemy head this turn's free steps plus
+    // paid steps reach, when what it is worth beats what we lose:
+    // their length - ours, half the drops for whoever is nearer them, their
+    // queen, their longest late on, a head near our queen.
+    bool trade_strike = true;
+    // Excursion: a worker with none of the pearls in sight to itself walks the
+    // real way (known map) towards the rich ground (ladder spawn rate at least
+    // rich_frac of the best), rich_pull per step, until rich_until. Tower
+    // Defense: in 7 of 15 server games no dragon of ours left the spiral box
+    // by r120 while theirs held the centre 8-17 strong.
+    double rich_pull = 0.0;
+    double rich_frac = 0.75;          // rich = spawn rate in the top quarter of spawning tiles
+    int rich_until = 150;
+    // v v140: 54-48 (queen fled into a 7-tile pocket on Australia, a King into an 8-tile U on Trauma).
+    bool flee_room_len = true;      // flight search: ending with less room than our body counts as boxed
+    // v v140: 56-46 alone (multi-step turns 8-15% -> 26-29%; the top teams ~50%); Portals 2-4 and 0-6, off there.
+    double split_max_density = 1.0;  // no growth split when this share of the tiles in sight hold our own dragons (1 = off)
+    double short_one_exit_penalty = 0.0;  // a 2-4 long dragon stepping onto a tile with at most one onward exit (0: the old 143)
+    int tree_pocket_len = 3;         // dragons up to this long are kept out of loop-free pockets (was 3 only)
+    int tree_pocket_pearls = 0;      // ...unless the pocket holds this many pearls (0: only length + pearls >= 4)
+    bool free_travel = true;
+    bool free_travel_explore = true;   // ...and with no pearl in sight, straight on for the remaining free steps (edge maps: multi-step turns 38% -> 56%, +3% pearls; ladder maps 50-52 v v142)        // after the chosen step, spend the remaining free steps along the path to our nearest pearl / champion
+    bool trade_strict = true;        // (edge maps 25-18, ladder maps 54-48 v the build without) ordinary-move trades only for their queen, a head trade_strict_gain longer, or drops a teammate reaches first
+    int trade_strict_gain = 4;
+    int trade_short_len = 0;         // a dragon this short also trades onto any longer head (0 = off)
+    int grow_from_round = 0;         // growers (main.cpp, growth split): 0 = off
+    int grow_one_in = 5;
+    // Foraging queen: no nest; she eats and moves like a worker (flight and
+    // the other queen rules stay), never growth-splits, and sheds back to
+    // queen_len_cap at cap + slack (5-6 long: two free steps a turn).
+    bool queen_forage = false;  // v145 v dev test 1: 5-29, queen dead by r113-141 (nest: r170-190) and eating 6 a game
+    bool trade_drop_guard = true;   // count reported heads near the drops; drops not ours count as a full loss; retire the old 5b strike
+    int trade_strike_max_steps = 8;
+    double trade_min_gain = 2.0;
+    int trade_endgame_round = 380;   // from here their longest is worth its length again
+    double trade_queen_value = 40.0;
+    double trade_guard_value = 12.0; // an enemy head within queen_guard_reach of our queen
+    int trade_guard_max_len = 4;     // ...only for a dragon this short (0 = any)
+    bool strike_count_paid = true;  // sprint segments paid on the way to a trade strike count as lost
+    bool strike_sure_len = true;     // the strike counts the enemy's visible length; shared reports only when 2 rounds fresh and in place
+    bool strike_feeder_free = false;  // a feeder's own length costs nothing in a trade strike
+    int queen_room_need = 6;         // teammates never take a step that leaves our queen fewer free tiles than this (0 = off)
+    // Guards: up to queen_guards short dragons near our queen keep
+    // queen_guard_dist from her, and go to meet an enemy head that comes near.
+    // Torpedo, blitz, shed tiers: each even alone v v139 (37-31, 35-33, 33-35 in 68),
+    // together 46-56 with the final queen 5.0 v 9.3 long: off.
+    bool queen_torpedo = false;       // their queen reported by sonar becomes the hunt target (assassins walk to her)
+    bool intel_blitz = false;         // the trade strike may end one step past our sight on a head reported last round (value halved)
+    bool queen_guard_phalanx = false; // with no hunter about, guards hold 2 tiles ahead of her head (she must be in sight)
+    bool queen_shed_tiers = false;    // her sheds keep 17/13/9/5 (free-step thresholds), not the front half
+    int queen_snowball_len = 0;       // early cap raised to this (9: three free steps a turn), 0 = off
+    double queen_snowball_pull = 3.0; // ...and her nest pulls this much harder towards pearls until then
+    // v v141: 8 -> 56-46 and 54-48 (queen alive 44 v 38 twice); 6 -> 47-54; 12 -> 45-56.
+    int queen_leash = 8;              // the queen keeps within this many steps (walking) of her spawn (0 = off)
+    double queen_leash_weight = 3000.0;   // nest: per step beyond
+    double queen_leash_flight = 2000.0;   // flight search: per step beyond, at a line's end
+    int queen_guard_min_units = 4;    // no guards in a smaller team (Tower Defense: the one worker guarded the box all game)
+    int queen_guards = 2; // with the beacon on: 42-60 v v136 while hearing her silenced the standby champion; with split_champion 58-44, queen alive 56 v 41 (no guards 48-54)
+    int queen_guard_dist = 3;
+    bool queen_guard_hover = false;  // true: they also hover at queen_guard_dist (v H4 54-48 against 61-41 without: they crowd her)
+    int queen_guard_range = 8;       // dragons this far (or nearer) from her may guard
+    int queen_guard_max_len = 8;
+    int queen_guard_heard_age = 8;   // rounds a heard queen position counts (guards and strikes)
+    // SOS: with an enemy head within queen_sos_reach the queen's beacon says
+    // so (bit 24), and up to queen_sos_guards dragons within queen_sos_range
+    // of her (and up to queen_sos_max_len long) come to meet the hunter.
+    int queen_sos_reach = 0;          // 0 = off; 6 (v132) v the top three 16-35 against v131 21-30, queen killed head-to-head 27 v 21 times
+    int queen_sos_guards = 6;
+    int queen_sos_range = 12;
+    int queen_sos_max_len = 12;
+    double queen_guard_weight = 3000.0;
+    // The queen keeps away from enemy heads teammates reported (out of her sight).
+    double queen_intel_weight = 5000.0;
+    int queen_intel_age = 6;
+    double queen_friend_weight = 0.0;  // flight: per tile nearer than 6 to an allied head; 1500 lost 43-59 v v131 (queen alive 36 v 45), 54-47 v H4
     // Free steps (ceil(L / 4) a turn): a path whose steps are all free and
-    // that eats a pearl is taken (5c); free_speed also takes two free steps
-    // down the plan with nothing to eat.
+    // that eats a pearl is taken (5c).
+    double corridor_yield_penalty = 8000.0;  // a step into a one-wide corridor with an older head of ours within 2 (0 = off): 27-21 v H4, 25-23 v v126
     bool free_sprint = true;
     bool free_sprint_champion = false;  // free-step eating for the champion where free_sprint is off
-    bool free_speed = false;
     int champ_elect_round = 420;
     int feed_round = 440;
     int champ_memory_rounds = 60;
     int feed_die_dist = 3;
-    // From feed_round a dragon that sees an ally 2+ longer (6+) feeds it.
-    // Off: 102-113 over two seed sets vs without.
-    bool merge_visible = false;
-    // Crown guard (main.cpp 3b): the champion or King this long keeps out of
-    // every visible enemy head's reach. 0: off. Self-play vs the old bot
-    // 48-48, vs a 3-step-sprint opp 45-51 (the old bot 49-47), and our
-    // longest dragons died no less often.
-    int crown_guard_min_len = 0;
-    int crown_guard_reach = 3;               // tiles (a sprint of n costs n - 1)
-    double crown_guard_penalty = 30000.0;    // per head in reach (80000 adjacent)
     // Flee (main.cpp 3b): a dragon this long (not feeding) pays
     // flee_weight x (5 - d)^2 per visible enemy head
     // within 4 tiles of where it would step. 0: off.
@@ -412,7 +490,7 @@ struct Profile {
     // Fan-out strength and reach (ally heads within this many tiles).
     double fan_out_weight = 2600.0;
     int fan_out_radius = 6;
-    // Look-ahead gut check (lookahead.hpp Config), used when lookahead_weight > 0.
+    // Look-ahead line values (lookahead.hpp Config).
     double la_w_length = 10.0;
     double la_w_territory = 1.0;
     double la_w_contact = 60.0;
@@ -442,17 +520,6 @@ struct Profile {
     double lookahead_until_ms = 30.0;  // ...and never past this far into it
     double lookahead_trap_penalty = 150000.0;  // a step every line of which dies
     int lookahead_depth = 3;             // moves imagined (2 always, 3 while time allows)
-    // Per gut-check point below the best step. 0: the look-ahead only vetoes
-    // steps every line of which dies. Sandbox, 12 seeded games vs the veto
-    // alone: 150 won 1/12 (vs 9/12), 15 lost one of 8 the veto won; the tuned
-    // scores above already weigh length, room and enemy heads, and a second
-    // opinion on top pulled moves off them.
-    double lookahead_weight = 0.0;
-    // Kamikaze sprint (a 2-3 long dragon sprints 2 steps onto a longer
-    // enemy head). It read enemy lengths that were always 0, so it never
-    // fired; once they were real it bled the team out (eliminated on Trophy
-    // and Devil where the bot without it won). Off.
-    bool kamikaze_sprint = false;
     // Drop rush (main.cpp 2b): a pearl on a tile a dragon lay on last round is
     // a death drop; within drop_reach steps we walk to it (score per step
     // closer, bonus for eating it). cheji bt ate 78 trade-drop pearls a game
@@ -466,17 +533,6 @@ struct Profile {
     // only below this kelp density (share seen so far); 1.0 = everywhere.
     double drop_max_kelp = 1.0;
     int drop_max_age = 12;
-    // Drop race (5c): sprint (2-3 steps, paid by the pearls on the path)
-    // onto a fresh drop any enemy head is within k + 3 of.
-    // Off: 77-103 alone, 73-107 with halving (a segment paid keeps dragons
-    // below split length, as with tempo sprints).
-    bool drop_race_sprint = false;
-    // Trade support (2c): an allied head within 2 of an enemy head is about to
-    // trade; dragons (shorter than support_max_len) within support_reach close
-    // to 2-3 tiles of that enemy head to eat the drops first.
-    double support_pull = 0.0;  // off: 94-86 with it vs 103-77 drop rush alone (Trauma 2-10)
-    int support_reach = 6;
-    int support_max_len = 8;
     // Wingman: vs cheji bt our nearest other head drifted from 5.0 to 7.0
     // tiles off a trade over its last 6 rounds (fan-out and ally repulsion
     // push heads apart); theirs held at 4.5-5 and ate 2.2x the drops. An
@@ -488,18 +544,6 @@ struct Profile {
     int wingman_max_len = 8;
     int wingman_reach = 6;
     double wingman_pull = 2000.0;
-    // A <= 3 long engaged head sends MSG_TRADE_CALL on its beams; wingmen that
-    // hear one within wingman_call_reach close in too.
-    bool wingman_calls = false;  // 91-89 vs no wingman (eats 164 vs 150, but the call displaces pearl broadcasts)
-    int wingman_call_reach = 10;
-    // Supported sprint trade (main.cpp 5): a <= 3 long dragon sprints 2
-    // steps onto an enemy head when the trade pays (hunt_target). Copied
-    // from cheji bt; off: 47-133 vs without (we bled length on even trades).
-    bool support_sprint_trade = false;
-    // Speed sprint (5c'): cheji bt's commonest sprint is 2 steps by a 3-long
-    // dragon with no enemy near, paying a segment for nothing on the path
-    // (642 of 1108 in 690005). With a plan target at least speed_sprint_min
-    // away, sprint 2 steps down the plan. Off (sparring proxy only).
     // Refuse losing trades (main.cpp 3b'): dragons shorter than flee_min_len
     // keep refuse_trade_reach off an enemy head whose trade would not pay.
     // 3000/2: 100-96 on ladder layouts (our trade-drop eats 198 vs 173),
@@ -507,14 +551,6 @@ struct Profile {
     double refuse_trade_weight = 3000.0;
     int refuse_trade_reach = 2;
     int refuse_trade_from = 0;  // not before this round (the opening race)
-    bool speed_sprint = false;
-    int speed_sprint_min = 3;
-    // Tempo sprints (5c): sprint without a racer when the pearls on the path
-    // pay for it (margin: pearls beyond the k - 1 it costs). Off: margin 0
-    // went 0-180 (a 3-long dragon sprinting through a pearl stays 3 and
-    // never splits: 2 splits vs 30 on Colosseum); margin 1 35-37.
-    bool tempo_sprint = false;
-    int tempo_sprint_margin = 1;
     // Denial sprints: most steps in a sprint through pearls (2 = the old
     // snatch only).
     int denial_sprint_max = 3;
@@ -558,19 +594,6 @@ struct Profile {
 // Map-specific profiles live in map_profiles.hpp.
 inline Profile const& general_profile();
 
-#ifdef CHEJI_PROXY
-// cheji bt as seen in its replays (series 473772-690005): 2-step speed
-// sprints, sprint trades and drop races, long dragons split in half, farms
-// both halves, trades hard once it has the numbers.
-inline void cheji_traits(Profile& p) {
-    p.speed_sprint = true;
-    p.support_sprint_trade = true;
-    p.drop_race_sprint = true;
-    p.halve_split_min_len = 8;
-    p.enemy_side_value = 1.0;
-    p.trade_edge_min_units = 4;
-}
-#endif
 inline Profile const* profile_for(char const* map_key);
 
 namespace detail {
@@ -687,7 +710,6 @@ private:
 class Strategist {
 public:
     // Call once per turn, straight after unswbc::update().
-    void set_hunger(int rounds) { hunger_ = rounds; }
     void begin_turn(Controller const& ct, Game const& game) {
         round_ = game.get_round_num();
         just_identified_ = false;
@@ -760,6 +782,34 @@ public:
     }
     // Ladder prior for a tile, in spawns per round: -1 without a table.
     float prior_rate(int x, int y) const { return has_prior_ ? prior_[map_.idx(x, y)] : -1.f; }
+    // Walking distance on the known map (portals included) to the nearest
+    // tile whose ladder spawn rate is in the top (1 - frac) of spawning tiles.
+    bool rich_field(float frac, std::vector<int16_t>& out) const {
+        if (!map_known() || !has_prior_) return false;
+        int const n = map_.w * map_.h;
+        // Rich: at least the frac-quantile of the tiles that spawn at all (the
+        // richest single tile is a 1-tile fountain nook on Tower Defense).
+        std::vector<float> rates;
+        for (int i = 0; i < n; ++i) if (prior_[i] > 0.f) rates.push_back(prior_[i]);
+        if (rates.empty()) return false;
+        std::sort(rates.begin(), rates.end());
+        float const mx = rates[std::min(rates.size() - 1, static_cast<std::size_t>(frac * static_cast<double>(rates.size())))];
+        out.assign(static_cast<std::size_t>(n), int16_t{30000});
+        std::vector<int> queue;
+        queue.reserve(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i)
+            if (prior_[i] >= mx) { out[static_cast<std::size_t>(i)] = 0; queue.push_back(i); }
+        for (std::size_t k = 0; k < queue.size(); ++k) {
+            int const u = queue[k];
+            for (int d = 0; d < 4; ++d) {
+                int const v = map_.next[static_cast<std::size_t>(u) * 4 + d];
+                if (v < 0 || out[static_cast<std::size_t>(v)] <= out[static_cast<std::size_t>(u)] + 1) continue;
+                out[static_cast<std::size_t>(v)] = static_cast<int16_t>(out[static_cast<std::size_t>(u)] + 1);
+                queue.push_back(v);
+            }
+        }
+        return true;
+    }
 
     // Tile the head lands on when moving d (follows portals when the map is known).
     Position landing(Position head, Direction d) const {
@@ -823,6 +873,16 @@ public:
         return false;
     }
     int num_originals() const { return (map_known() && map_.info) ? map_.info->num_spawns : 0; }
+    // Where our queen (dragon 0 or 1 of our file team) started: false unless
+    // the map and our side are known.
+    bool queen_home(int& x, int& y) const {
+        if (!map_known() || !side_known_ || !map_.info) return false;
+        for (int i = 0; i < map_.info->num_spawns; ++i) {
+            auto const& s = map_.info->spawns[i];
+            if (s.team == file_team_ && s.id <= 1) { x = s.x; y = s.y; return true; }
+        }
+        return false;
+    }
     int home_dist_at(Position p) const {
         if (!map_known() || home_.empty()) return -1;
         int const d = home_walk_[map_.idx(p.x, p.y)];
@@ -1317,11 +1377,6 @@ private:
             if (P.late_arrival_value < 1.0 && round_ < P.late_arrival_until && !away_.empty() && away_walk_[t] < kFar &&
                 away_walk_[t] + P.late_arrival_margin <= d)
                 v *= P.late_arrival_value;
-            // Restless: nothing eaten for a while, so ground we have not
-            // looked at lately is worth more than waiting here.
-            if (P.restless_after > 0 && hunger_ >= P.restless_after &&
-                (spawner_[t] < 0 || round_ - last_seen_[t] >= P.restless_stale))
-                v *= P.restless_boost;
             if (pocket_id_[t] >= 0 && std::find(taken_pockets.begin(), taken_pockets.end(), pocket_id_[t]) != taken_pockets.end())
                 v *= P.pocket_crowd;
             if (t == last_target_) v *= 1.15;  // stickiness against dithering
@@ -1356,21 +1411,6 @@ private:
     bool macro_everywhere_ = false;
     Profile const* active() const {
         Profile const* p = macro_ && (macro_everywhere_ || state_ == State::Failed) ? macro_ : profile_;
-#ifdef CHEJI_PROXY
-        // Sparring build (variants/cheji_proxy): cheji bt's traits on top of
-        // whichever profile the map picked.
-        static Profile const* keys[8] = {};
-        static Profile made[8];
-        for (int i = 0; i < 8; ++i) {
-            if (keys[i] == p) return &made[i];
-            if (!keys[i]) {
-                made[i] = *p;
-                cheji_traits(made[i]);
-                keys[i] = p;
-                return &made[i];
-            }
-        }
-#endif
         return p;
     }
     KnownMap map_;
@@ -1394,7 +1434,6 @@ private:
     bool has_prior_ = false;
     int target_ = -1;
     int last_target_ = -1;
-    int hunger_ = 0;
 };
 
 }  // namespace mapstrat

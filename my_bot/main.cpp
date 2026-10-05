@@ -41,7 +41,7 @@ constexpr int MSG_BARREN          = 7;  // the 7x7 window around (tx, ty) holds 
 constexpr int MSG_FOUNTAIN        = 8;  // (tx, ty) refilled len rounds after it was eaten
 constexpr int MSG_LONG_ENEMY      = 9;  // an enemy head at (tx, ty), len parts seen; id = rounds since seen
 constexpr int MSG_PORTAL_BAD      = 10; // crossing portal (len & 255) onto (tx, ty) is bad (kind: len >> 8); id = rounds left / 8
-constexpr int MSG_TRADE_CALL      = 11; // one of ours faces the enemy head at (tx, ty): wingmen close in
+constexpr int MSG_ENEMY_INTEL    = 11; // enemy (id & 63) head at (tx, ty), len long; bits 10-13 rounds since seen, bit 24 exact
 
 // Endgame consolidation (copied from top-ladder opp: from ~r400 its small
 // dragons gather at its longest one and die next to it, n 45 -> 4, longest
@@ -178,6 +178,14 @@ static HyperParams g_params;
 // True Corridor Pathfinding along Open Graph
 // ---------------------------------------------------------------------------
 static uint8_t g_bfs_visited[MAX_TILES];
+// Timed space (P.timed_space): turns until each body tile in sight is free
+// (0: no body; kVacateNever: a head, or a body whose tail we cannot see).
+// A body segment j from its tail is gone after j + 1 moves of its dragon;
+// our own segment i from the head after len - i of ours. One turn of margin
+// for a pearl eaten on the way (the tail then stays).
+constexpr int16_t kVacateNever = 30000;
+static int16_t g_vacate[MAX_TILES];
+static bool g_timed_space = false;
 
 // One step on the move graph: through a portal to its real exit once the map
 // is identified (stepping to the tile geometrically beside a portal edge is
@@ -286,6 +294,47 @@ bool cuts_off_ally(Controller const& ct, Position land, Position also = Position
         if (exits == 0) return true;
     }
     return false;
+}
+
+// Would our head on `land` shut our queen in? Her free water (no bodies, no
+// portals, up to `cap` tiles) with and without that tile: true when the step
+// takes it below `need`. 10 of 13 non-ram queen deaths in 52 server games had
+// an allied body on the one open side of her corridor.
+bool shuts_queen_in(Controller const& ct, Position land, int w, int h, int need, int cap) {
+    Tile const* qt = nullptr;
+    for (Tile const& tile : ct.get_tiles()) {
+        DragonPart const* a = tile.get_dragon();
+        if (a && a->is_head() && a->get_team() == ct.get_team() && a->get_id() <= 1 && a->get_id() != ct.get_id()) qt = &tile;
+    }
+    if (!qt) return false;
+    Position const qp = qt->get_position();
+    auto flood = [&](bool block) {
+        Position seen[24];
+        int n = 0, head = 0;
+        seen[n++] = qp;
+        while (head < n && n < cap + 1) {
+            Position const at = seen[head++];
+            Tile const* t = ct.get_tile(at);
+            if (!t) return cap;  // out of sight: open water for all we know
+            for (Direction d : Direction::get_direction_list()) {
+                if (!t->get_edge(d).is_passable() || t->get_edge(d).is_portal() || g_macro.is_kelp(at, d)) continue;
+                Position q = at.add_dir(d);
+                q = Position(((q.x % w) + w) % w, ((q.y % h) + h) % h);
+                if (block && q == land) continue;
+                Tile const* tq = ct.get_tile(q);
+                if (!tq) return cap;
+                if (tq->get_dragon()) continue;
+                bool dup = false;
+                for (int k = 0; k < n && !dup; ++k) dup = seen[k] == q;
+                if (dup) continue;
+                if (n >= 23) return cap;
+                seen[n++] = q;
+            }
+        }
+        return n - 1;
+    };
+    int const with = flood(true);
+    return with < need && flood(false) > with;
 }
 
 // Move-graph distance (portals included) from `from` to each tile within
@@ -573,11 +622,11 @@ SpaceEvaluation evaluate_space_safety(Controller const& ct, Position start, Dire
 
     int s_idx = to_idx(start.x, start.y, w);
     g_bfs_visited[s_idx] = 1;
-    g_queue.push(s_idx, 0);
+    g_queue.push(s_idx, 1);  // our head stands there after this move
 
     while (!g_queue.empty() && result.total_space < space_cap) {
         int curr_idx = g_queue.pop_val();
-        g_queue.pop_dist();
+        int const curr_t = g_queue.pop_dist();
         result.total_space++;
 
         Position cpos(idx_x(curr_idx, w), idx_y(curr_idx, w));
@@ -608,11 +657,18 @@ SpaceEvaluation evaluate_space_safety(Controller const& ct, Position start, Dire
             if (g_bfs_visited[nidx]) continue;
 
             Tile const* nt = ct.get_tile(nxt);
-            // Treat non-tail dragon parts as obstacles
-            if (nt && nt->get_dragon() && (my_tail.x == -1 || nxt != my_tail)) continue;
+            // Treat non-tail dragon parts as obstacles...
+            if (nt && nt->get_dragon() && (my_tail.x == -1 || nxt != my_tail)) {
+                // ...unless (timed space) the segment is gone by the time we
+                // get there: then it is open water, and if it is ours, a way
+                // to follow our own tail round (a safe loop).
+                int const v = g_timed_space ? g_vacate[nidx] : kVacateNever;
+                if (v >= kVacateNever || curr_t + 1 <= v) continue;
+                if (nt->get_dragon()->get_id() == my_id) result.can_reach_tail = true;
+            }
 
             g_bfs_visited[nidx] = 1;
-            g_queue.push(nidx, 0);
+            g_queue.push(nidx, curr_t + 1);
         }
     }
 
@@ -734,6 +790,10 @@ TreePocket scan_tree_pocket(Controller const& ct, Position head, Position start,
 }
 
 
+inline bool g_just_exited_portal_id_set_this_turn(Tile const* head_tile, Direction d) {
+    return head_tile && head_tile->get_edge(d).is_portal();
+}
+
 // ---------------------------------------------------------------------------
 // 64-Bit Sonar Encoding Protocol
 // ---------------------------------------------------------------------------
@@ -814,6 +874,10 @@ struct Fountain {
 };
 static std::vector<Fountain> g_fountains;
 static uint8_t g_pearl_seen[MAX_TILES];  // a pearl lay here when we last looked
+static uint8_t g_spawn_events[MAX_TILES];  // pearls this dragon has watched appear on the tile (proven trenches)
+// Proven trenches this dragon has stood at: first tile inside, round last in sight.
+struct TrenchMemo { Position first; int round; };
+static std::vector<TrenchMemo> g_trenches;
 // Death drops: pearls can't spawn under a dragon, so a pearl on a tile we saw
 // a dragon part on last round was dropped by a death (usually a trade).
 static int16_t g_body_seen_round[MAX_TILES];
@@ -844,13 +908,49 @@ struct EnemyHead {
 };
 static std::vector<EnemyHead> g_enemy_heads;
 
+// Enemy intel shared by the team (MSG_ENEMY_INTEL), one slot per id & 63
+// (sonar carries 6 bits of id): where its head was, and how long it is.
+struct EnemyIntel {
+    int round = -1000;   // when it was seen
+    Position pos{-1, -1};
+    int len = 0;         // a lower bound unless exact
+    bool exact = false;  // all of it was in sight
+    bool queen = false;  // their queen (seen as id 0/1; carried on bit 25)
+    int len_round = -1000;  // when that length was last seen or reported (not carried over)
+};
+static std::array<EnemyIntel, 64> g_intel;
+// Rounds an older, longer length outlives a partial sighting. It was the whole
+// intel memory (25): dragons split at 4 and sprint, so a 7-long seen once and
+// then glimpsed at the rim as 2 parts stayed "7" and was struck by a 5-long.
+static int g_intel_len_age = 3;
+void intel_note(int id, Position pos, int len, bool exact, int seen, int memory, bool queen = false) {
+    EnemyIntel& r = g_intel[static_cast<std::size_t>(id & 63)];
+    if (seen >= r.round) r.queen = queen;
+    if (seen < r.round) {
+        // An older sighting still bounds the length from below.
+        if (!r.exact && seen >= r.round - memory && seen >= r.round - g_intel_len_age && len > r.len) r.len = len, r.len_round = seen;
+        return;
+    }
+    // A lower bound keeps what we knew (it only grows by eating); a whole
+    // view replaces it (it split, or sprinted).
+    int const known = (!exact && r.round >= seen - memory && r.len_round >= seen - g_intel_len_age) ? r.len : 0;
+    bool const same_round = seen == r.round;
+    int const was = r.len;
+    r.len = exact ? (same_round && r.exact ? std::max(r.len, len) : len) : std::max(len, known);
+    if (exact || len >= known || r.len != was) r.len_round = seen;
+    r.exact = exact || (same_round && r.exact);
+    r.pos = pos;
+    r.round = seen;
+}
+
 // Walking distance to the hunt target over the remembered map (pursuit.hpp),
 // kept while the target stays put.
 // Pockets of the identified map (pursuit::enclosure): empty until it is known.
 static std::vector<int16_t> g_pockets;
-// Rally point of the identified map (Profile::rally) and walking distance to it.
-static Position g_rally(-1, -1);
-static std::vector<int16_t> g_rally_field;
+static std::vector<int16_t> g_queen_home;  // walking distance from our queen's own spawn (queen only; queen_leash)
+static Position g_queen_spawn(-1, -1);
+static std::vector<int16_t> g_rich;   // walking distance to rich ground (rich_field), empty if unknown
+static bool g_rich_tried = false;
 static std::vector<int16_t> g_dead_depth;  // steps into a dead-end branch of the identified map (0: on a loop)
 static std::vector<uint8_t> g_exits;  // open sides per tile (not kelp, not portal) on the identified map
 
@@ -917,9 +1017,6 @@ struct BadPortal {
     int kind;
 };
 static std::vector<BadPortal> g_bad_portals;
-// Trade calls heard (MSG_TRADE_CALL): enemy heads an ally has squared up to.
-struct TradeCall { Position pos; int round; };
-static std::vector<TradeCall> g_trade_calls;
 constexpr int BAD_PORTAL_BARREN_ROUNDS = 150;
 constexpr int BAD_PORTAL_HOSTILE_ROUNDS = 25;
 constexpr int BAD_PORTAL_OCCUPIED_ROUNDS = 40;
@@ -968,9 +1065,18 @@ struct ChampionInfo {
     int hops = 0;
     int round = -100;
     bool queen = false;  // the report is of our queen (dragon 0 or 1)
+    bool sos = false;    // ...and she is hunted (bit 24): every short dragon in range comes
     bool fresh(int now) const { return now - round <= 3; }
 };
 static ChampionInfo g_champ;
+// split_champion: the queen's reports live here, the longest non-queen
+// dragon (the standby champion) in g_champ, so hearing the queen no longer
+// wipes out who the champion is.
+static ChampionInfo g_queen_rep;
+// Where our queen was last seen or heard of (any age): feeders that cannot
+// hear her beacon (it stops at kelp) walk there, then to her spawn.
+struct QueenSighting { Position pos{-1, -1}; int round = -1000; };
+static QueenSighting g_queen_last;
 static int g_enemy_max_len = 0;  // most parts of one enemy dragon seen at once (a lower bound)
 
 // Map knowledge for chamber_tactics.hpp: this turn's vision first, then what
@@ -1074,6 +1180,13 @@ inline void turn_split(Controller& ct, int child) {
     ct.do_split(child);
     g_turn_steps.clear();  // the head stays where it is
 }
+// The crown beacon (our queen's or champion's, or the relay of one we
+// heard): sent on every beam nothing else claimed this turn. It used to be
+// queued only at the end of the general move (9), so a turn that ended
+// early (the queen's nest and flight, strikes, splits, rooms, feeding)
+// sent nothing: no dragon of ours heard our queen on any map, all game.
+static uint64_t g_default_beam = 0;
+static std::array<uint64_t, 4> g_default_dir{};  // per direction, ahead of g_default_beam (split_champion relays)
 inline void queue_sonar(Direction d, uint64_t msg) {
     g_sonar_out[dir_slot(d)] = msg;
     g_sonar_set[dir_slot(d)] = true;
@@ -1087,6 +1200,14 @@ static char g_gate = '-';  // why no growth split this turn ('-': section not re
 #ifdef MOVE_DEBUG
 static char g_dbg[96] = "";  // per step N/E/S/W: X (refused) or score in thousands; planner target; pearl distance
 #endif
+
+// Portal probe: vision stops at a portal, a sonar beam does not. A head that
+// ends its turn on a tile with a portal edge casts only the beam through it;
+// the echo next turn says whether that beam struck a dragon beyond (740 of
+// our dragons in 123 ladder games stepped through onto a body).
+struct PortalProbe { int round = -9; Position at{-1, -1}; Direction dir = Direction::NORTH; };
+static PortalProbe g_probe;
+static int g_probe_state = 0;  // this turn, for g_probe.dir from where we stand: 0 unknown, 1 clear, 2 struck a dragon
 
 void finish_turn(Controller& ct) {
     if (g_role_tag[0]) {
@@ -1112,6 +1233,12 @@ void finish_turn(Controller& ct) {
         }
         head = n;
     }
+    for (int k = 0; k < 4; ++k) {
+        uint64_t const m = g_default_dir[static_cast<std::size_t>(k)] ? g_default_dir[static_cast<std::size_t>(k)] : g_default_beam;
+        if (m && !g_sonar_set[k]) { g_sonar_out[k] = m; g_sonar_set[k] = true; }
+    }
+    g_default_beam = 0;
+    g_default_dir.fill(0);
     // One beam a turn (turning each round) carries a fountain we know, so
     // it spreads through the team (the endgame crown beacon keeps all four).
     bool const warn = !g_bad_portals.empty() && (g_round % 2 == 0 || g_fountains.empty());
@@ -1125,8 +1252,30 @@ void finish_turn(Controller& ct) {
         queue_sonar(Direction::get_direction_list()[(g_round + 2) % 4],
                     encode_sonar_64(MSG_FOUNTAIN, ct.get_id(), f.pos.x, f.pos.y, f.gap));
     }
-    // A fresh long enemy head goes out on another beam (and is relayed).
-    if (g_long_enemy.len > 0 && g_round - g_long_enemy.round <= 3) {
+    // Enemy intel on another beam (and relayed): the longest enemy we know
+    // of every other round, the rest in turn, so lengths and places spread
+    // through the team. It carries the old long-enemy report too.
+    int intel_pick = -1;
+    if (g_strat.profile().enemy_intel) {
+        std::array<int, 64> fresh{};
+        int n = 0, longest = -1;
+        for (int i = 0; i < 64; ++i) {
+            EnemyIntel const& r = g_intel[static_cast<std::size_t>(i)];
+            if (r.pos.x < 0 || g_round - r.round > 15) continue;
+            fresh[static_cast<std::size_t>(n++)] = i;
+            if (longest < 0 || r.len > g_intel[static_cast<std::size_t>(longest)].len) longest = i;
+        }
+        if (n > 0) intel_pick = g_round % 2 == 0 ? longest : fresh[static_cast<std::size_t>((g_round / 2 + ct.get_id()) % n)];
+        for (int k = 0; k < n && g_round % 2 == 0 && g_strat.profile().queen_torpedo; ++k)
+            if (g_intel[static_cast<std::size_t>(fresh[static_cast<std::size_t>(k)])].queen) intel_pick = fresh[static_cast<std::size_t>(k)];
+    }
+    if (intel_pick >= 0) {
+        EnemyIntel const& r = g_intel[static_cast<std::size_t>(intel_pick)];
+        queue_sonar(Direction::get_direction_list()[(g_round + 3) % 4],
+                    encode_sonar_64(MSG_ENEMY_INTEL, intel_pick, r.pos.x, r.pos.y, std::min(r.len, 1023)) |
+                        (static_cast<uint64_t>(std::min(g_round - r.round, 15)) << 10) | (static_cast<uint64_t>(r.exact) << 24) |
+                        (static_cast<uint64_t>(r.queen) << 25));
+    } else if (g_long_enemy.len > 0 && g_round - g_long_enemy.round <= 3) {
         queue_sonar(Direction::get_direction_list()[(g_round + 3) % 4],
                     encode_sonar_64(MSG_LONG_ENEMY, std::min(g_round - g_long_enemy.round, 63), g_long_enemy.pos.x,
                                     g_long_enemy.pos.y, std::min(g_long_enemy.len, 1023)));
@@ -1139,6 +1288,24 @@ void finish_turn(Controller& ct) {
             int const pid = t ? t->get_edge(d).get_portal_id() : PORTAL_ID_UNKNOWN;
             // The id field carries our length (how long the lock holds).
             queue_sonar(d, encode_sonar_64(MSG_PORTAL_LOCK, std::min(ct.get_length(), 63), head.x, head.y, pid));
+        }
+    }
+    if (head_known && g_strat.profile().portal_probe) {
+        Tile const* t = ct.get_tile(head);
+        int pick = -1;
+        auto const all = Direction::get_direction_list();
+        for (int k = 0; k < 4; ++k) {
+            Direction const d = all[k];
+            bool const portal = t ? t->get_edge(d).is_portal() : (g_macro.is_portal(head, d) || g_strat.known_portal(head.x, head.y, d));
+            if (!portal) continue;
+            // The edge ahead first (the one we walked up to).
+            if (pick < 0 || (!g_turn_steps.empty() && d == g_turn_steps.back())) pick = k;
+        }
+        if (pick >= 0) {
+            for (int k = 0; k < 4; ++k)
+                if (k != dir_slot(all[pick])) g_sonar_set[k] = false;
+            if (!g_sonar_set[dir_slot(all[pick])]) queue_sonar(all[pick], encode_sonar_64(MSG_PEARL_CLAIM, ct.get_id(), head.x, head.y, 0));
+            g_probe = {g_round, head, all[pick]};
         }
     }
     auto const dirs = Direction::get_direction_list();
@@ -1337,13 +1504,6 @@ int main() {
         look::memory().update(ct, round);
 
         // Map detection: general profile until one known map matches.
-        // Hunger: rounds since this dragon last grew. A hungry one stops
-        // waiting on the spawners it knows and goes looking (see restless_after).
-        static int s_prev_len = -1, s_last_eat = -1;
-        if (s_prev_len < 0 || my_len > s_prev_len) s_last_eat = round;
-        s_prev_len = my_len;
-        int const hungry_rounds = round - s_last_eat;
-        g_strat.set_hunger(hungry_rounds);
         g_strat.begin_turn(ct, game);
         macro_turn(map_w, map_h);
         mapstrat::Profile const& P = g_strat.profile();
@@ -1373,6 +1533,10 @@ int main() {
                 }
             }
             pursuit::enclosure(g_strat.known().next, map_w * map_h, g_pockets);
+            if (!g_rich_tried && P.rich_pull > 0) {
+                g_rich_tried = true;
+                if (!g_strat.rich_field(static_cast<float>(P.rich_frac), g_rich)) g_rich.clear();
+            }
             pursuit::dead_end_depth(g_strat.known().next, map_w * map_h, g_dead_depth);
             g_exits.assign(static_cast<std::size_t>(map_w) * map_h, 0);
             for (std::size_t e = 0; e < g_strat.known().edge_type.size(); ++e)
@@ -1380,7 +1544,6 @@ int main() {
             ct.set_indicator_string(g_strat.label());
         } else if (g_strat.just_lost()) {
             g_pockets.clear();
-            g_rally = Position(-1, -1);
             g_dead_depth.clear();
             g_exits.clear();
             // The map turned out not to be the one we loaded: forget its layout.
@@ -1407,22 +1570,20 @@ int main() {
         // 1. Process Incoming Sonar Messages & Radar Echoes
         // -------------------------------------------------------------------
         claimed_pearl_targets.clear();
-        bool side_changed = false;
         for (auto const& tile : ct.get_tiles()) {
             DragonPart const* part = tile.get_dragon();
             if (part && part->get_id() < g_strat.num_originals())
-                side_changed |= g_strat.learn_from_original(part->get_id(), part->get_team() == unswbc::Team::A);
+                g_strat.learn_from_original(part->get_id(), part->get_team() == unswbc::Team::A);
         }
         std::erase_if(g_portal_locks, [&](PortalLock const& l) { return l.until < round; });
         std::erase_if(g_bad_portals, [&](BadPortal const& b) { return b.until < round; });
-        std::erase_if(g_trade_calls, [&](TradeCall const& c) { return c.round < round - 2; });
         // We crossed a portal last turn: this is its landing.
         if (g_just_exited_portal_id != -1) g_scout = {g_just_exited_portal_id, head_pos, round};
 
         for (uint64_t msg : ct.get_sonar_messages()) {
             int s_type, s_id, s_len, s_tx, s_ty;
             if (decode_sonar_64(msg, s_type, s_id, s_len, s_tx, s_ty)) {
-                if ((msg >> 21) & 1) side_changed |= g_strat.learn_side(((msg >> 22) & 1) != 0);
+                if ((msg >> 21) & 1) g_strat.learn_side(((msg >> 22) & 1) != 0);
                 if (s_type == MSG_ENEMY_ALERT) {
                     g_macro.enemy_ever_seen = true;
                     g_macro.last_enemy_sighting = Position(s_tx, s_ty);
@@ -1442,6 +1603,14 @@ int main() {
                     if (s_id != (my_id & 0x3F) || (((msg >> 20) & 1) && my_id > 1)) {
                         // Take the longest champion; for the same one keep the most direct report.
                         bool const s_queen = P.queen_rules && ((msg >> 20) & 1);
+                        if (P.split_champion && s_queen) {
+                            // The queen's own record: the most direct report of her.
+                            if (my_id > 1 && (s_id != g_queen_rep.id || hops <= g_queen_rep.hops || round > g_queen_rep.round))
+                                g_queen_rep = {Position(s_tx, s_ty), s_id, s_len, hops, round, true, ((msg >> 24) & 1) != 0};
+                            if (s_tx < map_w && s_ty < map_h && round - 1 >= g_queen_last.round)
+                                g_queen_last = {Position(s_tx, s_ty), round - 1};
+                            continue;
+                        }
                         bool const have_queen = P.queen_rules && g_champ.queen && round - g_champ.round <= P.champ_memory_rounds;
                         bool const same = (g_champ.fresh(round) || (s_queen && have_queen)) && s_id == g_champ.id;
                         bool const better = s_queen || (!have_queen && (!g_champ.fresh(round) || s_len > g_champ.len ||
@@ -1453,6 +1622,10 @@ int main() {
                             g_champ.hops = hops;
                             g_champ.round = round;
                             g_champ.queen = s_queen;
+                            g_champ.sos = s_queen && ((msg >> 24) & 1);
+                        }
+                        if (s_queen && s_tx < map_w && s_ty < map_h && round - 1 >= g_queen_last.round) {
+                            g_queen_last = {Position(s_tx, s_ty), round - 1};
                         }
                     }
                 } else if (s_type == MSG_PORTAL_LOCK) {
@@ -1474,10 +1647,18 @@ int main() {
                 } else if (s_type == MSG_PORTAL_BAD) {
                     if (s_tx < map_w && s_ty < map_h)
                         note_bad_portal(s_len & 255, Position(s_tx, s_ty), round - 1 + s_id * 8, s_len >> 8);
-                } else if (s_type == MSG_TRADE_CALL) {
-                    if (s_tx < map_w && s_ty < map_h) g_trade_calls.push_back({Position(s_tx, s_ty), round - 1});
                 } else if (s_type == MSG_LONG_ENEMY) {
                     if (s_tx < map_w && s_ty < map_h) note_long_enemy(Position(s_tx, s_ty), s_len, round - 1 - s_id);
+                } else if (s_type == MSG_ENEMY_INTEL) {
+                    if (s_tx < map_w && s_ty < map_h) {
+                        int const seen = round - 1 - static_cast<int>((msg >> 10) & 0xF);
+                        bool const s_eq = ((msg >> 25) & 1) != 0;
+                        intel_note(s_id, Position(s_tx, s_ty), s_len, ((msg >> 24) & 1) != 0, seen, P.intel_memory, s_eq);
+                        if (s_len >= P.assassin_min_enemy_len) note_long_enemy(Position(s_tx, s_ty), s_len, seen);
+                        // Torpedo: their queen reported anywhere is the hunt target
+                        // (counts as 60 long, as when one of us sees her).
+                        if (s_eq && P.queen_torpedo) note_long_enemy(Position(s_tx, s_ty), 60, seen);
+                    }
                 } else if (s_type == MSG_FOUNTAIN) {
                     if (s_len >= 1 && s_len <= P.fountain_gap && s_tx < map_w && s_ty < map_h) note_fountain(Position(s_tx, s_ty), s_len);
                 } else if (s_type == MSG_PEARL_CLAIM) {
@@ -1491,24 +1672,10 @@ int main() {
             }
         }
 
-        // Rally point: the open tile deepest in our half (furthest from the
-        // enemy's spawns relative to ours, within 15 steps of ours). Every
-        // dragon computes the same one from the map alone.
-        if (g_strat.map_known() && !g_exits.empty() && (g_rally.x == -1 || side_changed)) {
-            g_rally = Position(-1, -1);
-            for (int need = 4; need >= 2 && g_rally.x == -1; --need) {
-                int best = -100000;
-                for (int ti = 0; ti < map_w * map_h; ++ti) {
-                    if (g_exits[ti] < need || g_pockets[ti] != pursuit::OPEN_WATER) continue;
-                    Position const tp(idx_x(ti, map_w), idx_y(ti, map_w));
-                    int const hd = g_strat.home_dist_at(tp), ad = g_strat.away_dist_at(tp);
-                    if (hd < 0 || ad < 0 || hd > 15) continue;
-                    if (ad - hd > best) { best = ad - hd; g_rally = tp; }
-                }
-            }
-            if (g_rally.x != -1) pursuit::hunt_field(ChamberWorld{ct}, map_w, map_h, g_rally, 250, g_rally_field);
-        }
         auto const echoes = ct.get_sonar_echoes();
+        g_probe_state = 0;
+        if (g_probe.round == round - 1 && g_probe.at == head_pos)
+            g_probe_state = echoes.ally + echoes.ally_head + echoes.enemy + echoes.enemy_head > 0 ? 2 : 1;
         if (echoes.enemy > 0 || echoes.enemy_head > 0) {
             g_macro.enemy_ever_seen = true;
             g_macro.isolated_map_confirmed = false;
@@ -1545,6 +1712,11 @@ int main() {
             if (g_macro.last_seen_round[p_idx] == round - 1 && g_pearl_seen[p_idx] && !tile.has_pearl() &&
                 tile.get_pearl_time() >= 0 && tile.get_pearl_time() + 1 <= P.fountain_gap)
                 note_fountain(pos, tile.get_pearl_time() + 1);
+            // A pearl where we saw none the round before: the tile spawned (a
+            // death drop lies under a body we saw there, so it is not counted).
+            if (tile.has_pearl() && !g_pearl_seen[p_idx] && g_macro.last_seen_round[p_idx] == round - 1 &&
+                g_body_seen_round[p_idx] != round - 1 && g_spawn_events[p_idx] < 250)
+                ++g_spawn_events[p_idx];
             g_pearl_seen[p_idx] = tile.has_pearl() ? 1 : 0;
             g_macro.last_seen_round[p_idx] = round;
             if (tile.has_pearl() || tile.get_pearl_time() >= 0 || g_macro.is_spawner[p_idx]) window_barren = false;
@@ -1575,7 +1747,7 @@ int main() {
                 // A pearl that will lie there by the time we walk over is a
                 // target like any other (nothing used the countdowns before).
                 if (P.soon_pearls && p_time >= 1 && p_time <= P.soon_max && !tile.get_dragon() &&
-                    p_time <= torus_dist(head_pos.x, head_pos.y, pos.x, pos.y, map_w, map_h) + 1) {
+                    p_time <= torus_dist(head_pos.x, head_pos.y, pos.x, pos.y, map_w, map_h) + P.soon_wait) {
                     upcoming_spawns.push_back(pos);
                 }
             }
@@ -1618,6 +1790,17 @@ int main() {
             }
             if (!is_claimed) visible_pearls.push_back(sp);
         }
+        // Trench return: with nothing else to go for, walk back to a proven
+        // trench we have not looked into for trench_return_after rounds (in
+        // sight its real pearls and countdowns are the targets, not this).
+        for (TrenchMemo& tm : g_trenches) {
+            int dx = std::abs(tm.first.x - head_pos.x), dy = std::abs(tm.first.y - head_pos.y);
+            dx = std::min(dx, map_w - dx);
+            dy = std::min(dy, map_h - dy);
+            if (std::max(dx, dy) <= 3) tm.round = round;
+            else if (P.trench_return_after > 0 && (P.trench_return_always || visible_pearls.empty()) && round - tm.round >= P.trench_return_after)
+                visible_pearls.push_back(tm.first);
+        }
 
         std::vector<DragonScan> enemies;
         std::vector<DragonScan> allies;
@@ -1658,6 +1841,106 @@ int main() {
         // row-major, not body order); unknown when the walk leaves our vision.
         std::vector<Position> my_body(std::max(my_len, 1));
         int const traced = chamber::trace_body(ct, ChamberWorld{ct}, my_body.data(), my_len);
+
+        g_intel_len_age = P.intel_len_age;
+        // Timed space: when each body tile in sight will be free (g_vacate).
+        g_timed_space = P.timed_space == 1;
+        if (P.timed_space > 0) {
+            int const n_tiles = map_w * map_h;
+            std::fill(g_vacate, g_vacate + n_tiles, int16_t{0});
+            // Other dragons: walk each body from its tail (a segment no other
+            // segment of its dragon points into) towards the head. A tail on
+            // the rim of our window may go on out of sight: then unknown.
+            std::vector<std::pair<int, DragonPart const*>> parts;  // (tile, part)
+            for (Tile const& tile : ct.get_tiles()) {
+                DragonPart const* part = tile.get_dragon();
+                if (!part) continue;
+                Position const pp = tile.get_position();
+                int const pi = to_idx(pp.x, pp.y, map_w);
+                g_vacate[pi] = kVacateNever;
+                if (part->get_id() != my_id && !part->is_head()) parts.push_back({pi, part});
+            }
+            auto part_at = [&](Position q) -> DragonPart const* {
+                Tile const* tq = ct.get_tile(q);
+                return tq ? tq->get_dragon() : nullptr;
+            };
+            for (auto const& [pi, part] : parts) {
+                Position const pp(idx_x(pi, map_w), idx_y(pi, map_w));
+                // Is anything of the same dragon pointing into this segment?
+                bool fed = false;
+                for (Direction d : Direction::get_direction_list()) {
+                    Position const q = pp.add_dir(d);
+                    DragonPart const* o = part_at(q);
+                    if (o && o->get_id() == part->get_id() && !o->is_head() && q.add_dir(o->get_dir()) == pp) fed = true;
+                }
+                if (fed) continue;
+                int dx = std::abs(pp.x - head_pos.x), dy = std::abs(pp.y - head_pos.y);
+                dx = std::min(dx, map_w - dx);
+                dy = std::min(dy, map_h - dy);
+                if (std::max(dx, dy) >= 3) continue;  // on the rim: the body may go on beyond sight
+                // A true tail: walk to the head, j moves until each segment is gone.
+                Position q = pp;
+                for (int j = 0; j < 64; ++j) {
+                    DragonPart const* o = part_at(q);
+                    if (!o || o->get_id() != part->get_id() || o->is_head()) break;
+                    g_vacate[to_idx(q.x, q.y, map_w)] = static_cast<int16_t>(j + 2);
+                    Tile const* tq = ct.get_tile(q);
+                    if (tq && tq->get_edge(o->get_dir()).is_portal()) break;
+                    q = q.add_dir(o->get_dir());
+                    q = Position(((q.x % map_w) + map_w) % map_w, ((q.y % map_h) + map_h) % map_h);
+                }
+            }
+            // Our own body: segment i from the head is free after len - i of
+            // our moves (stepping onto the tile our tail leaves this turn is death).
+            for (int i = 1; i < traced; ++i)
+                g_vacate[to_idx(my_body[i].x, my_body[i].y, map_w)] = static_cast<int16_t>(my_len - i + 1);
+        }
+        // len/origin/own_shift: the walker's length, the tile its head leaves, and how
+        // many moves sooner our own segments are gone for it (a split child: the
+        // parent is that much shorter).
+        auto walk_depth = [&](Position first, Direction first_dir, int cap, int len = -1, Position origin_pos = Position(-1, -1), int own_shift = 0) -> int {
+            if (len < 0) len = my_len, origin_pos = head_pos;
+            Position path[16];
+            int nodes = 0;
+            int best_d = 0;
+            auto wrap = [&](Position q) { return Position(((q.x % map_w) + map_w) % map_w, ((q.y % map_h) + map_h) % map_h); };
+            auto rec = [&](auto&& self, Position at, Direction facing, int t) -> bool {  // true: got out or reached cap
+                path[t] = at;
+                if (t > best_d) best_d = t;
+                if (t >= cap) return true;
+                int dx = std::abs(at.x - head_pos.x), dy = std::abs(at.y - head_pos.y);
+                dx = std::min(dx, map_w - dx);
+                dy = std::min(dy, map_h - dy);
+                if (std::max(dx, dy) > 3) return best_d = cap, true;  // out of sight: unknown water
+                Tile const* tt = ct.get_tile(at);
+                if (!tt) return best_d = cap, true;
+                if (++nodes > 3000) return best_d = cap, true;
+                for (Direction d : Direction::get_direction_list()) {
+                    if (d == facing.get_opposite()) continue;
+                    if (g_macro.is_kelp(at, d) || !tt->get_edge(d).is_passable()) continue;
+                    if (tt->get_edge(d).is_portal()) {
+                        if (g_macro.bad_portals[tt->get_edge(d).get_portal_id() & 0xFF]) continue;
+                        return best_d = cap, true;
+                    }
+                    Position const n = wrap(at.add_dir(d));
+                    int const nt = t + 1;  // our move number on arrival
+                    bool const origin = n == origin_pos;  // free once our whole body has passed
+                    bool own = origin && nt <= len + 1;
+                    for (int j = std::max(1, nt - len - 1); j <= t && !own; ++j) own = path[j] == n;
+                    if (own) continue;
+                    Tile const* ntile = ct.get_tile(n);
+                    if (!origin && ntile && ntile->get_dragon()) {
+                        int v = g_vacate[to_idx(n.x, n.y, map_w)];
+                        if (v < kVacateNever && ntile->get_dragon()->get_id() == my_id) v -= own_shift;
+                        if (v >= kVacateNever || nt <= v) continue;
+                    }
+                    if (self(self, n, d, nt)) return true;
+                }
+                return false;
+            };
+            rec(rec, first, first_dir, 1);
+            return best_d;
+        };
         // For room proofs the whole body must be placed: segments out of
         // sight (behind a portal: vision stops there) come from our own trail
         // when it agrees with what we traced (the body is the last my_len
@@ -1748,6 +2031,7 @@ int main() {
             }
         }
 
+        std::vector<std::pair<int, int>> seen_len;  // (enemy id, parts in sight): what we know for certain
         {
             std::vector<std::pair<int, int>> parts;  // (enemy id, visible parts)
             for (auto const& e : enemies) {
@@ -1756,6 +2040,7 @@ int main() {
                 else it->second++;
             }
             for (auto const& p : parts) g_enemy_max_len = std::max(g_enemy_max_len, p.second);
+            seen_len = parts;
             // Each enemy's length as far as we can see it (a lower bound);
             // it was never filled in, so every test of it read 0.
             for (auto& e : enemies)
@@ -1781,7 +2066,67 @@ int main() {
             }
             if (it == g_enemy_heads.end()) g_enemy_heads.push_back({e.id, e.pos, e.length, round, whole});
             else *it = {e.id, e.pos, whole ? e.length : std::max(e.length, round - it->round <= 3 ? it->len : 0), round, whole};
+            if (P.enemy_intel) intel_note(e.id, e.pos, e.length, whole, round, P.intel_memory, P.queen_rules && e.id <= 1);
         }
+        // What the team knows of each enemy's length (only ever more than
+        // the parts we see ourselves): every rule below reads e.length.
+        if (P.enemy_intel) {
+            for (auto& e : enemies) {
+                // An enemy wholly inside our window is as long as it looks: the
+                // shared record may be older (it has split or sprinted since) or
+                // another dragon's (the slot is its id mod 64). 2-long enemies
+                // were struck as long ones (33 long-on-short strikes in 88 games).
+                if (P.intel_trust_sight) {
+                    bool whole = true;
+                    for (auto const& o : enemies) {
+                        if (o.id != e.id) continue;
+                        int dx = std::abs(o.pos.x - head_pos.x), dy = std::abs(o.pos.y - head_pos.y);
+                        dx = std::min(dx, map_w - dx);
+                        dy = std::min(dy, map_h - dy);
+                        if (std::max(dx, dy) >= 3) whole = false;
+                    }
+                    if (whole) continue;
+                }
+                EnemyIntel const& r = g_intel[static_cast<std::size_t>(e.id & 63)];
+                // ...and a record is this dragon's only if it could have come from
+                // there since (one slot serves every id with the same last 6 bits).
+                bool const same = !P.intel_trust_sight || r.pos.x < 0 ||
+                    torus_dist(r.pos.x, r.pos.y, e.pos.x, e.pos.y, map_w, map_h) <= 2 * (round - r.round) + (e.is_head ? 2 : 5);
+                if (r.round >= round - (P.intel_trust_sight ? std::min(P.intel_memory, 8) : P.intel_memory) && same)
+                    e.length = std::max(e.length, r.len);
+            }
+            for (EnemyHead& m : g_enemy_heads) {
+                EnemyIntel const& r = g_intel[static_cast<std::size_t>(m.id & 63)];
+                if (r.round >= round - P.intel_memory && r.len > m.len) m.len = r.len, m.whole = m.whole || r.exact;
+            }
+        }
+        // Reach rule: a visible enemy head can stand on q on its next turn
+        // (its free steps, then a paid burst down to length 2). In 123 ladder
+        // games 196 of our 8+ dragons died to a head stepping onto theirs,
+        // 178 with the killer in view one or two tiles off when we moved
+        // (a 2-long beside us, a 3-long two away), 47 right after a sprint
+        // of ours ended there. Walls are ignored (it errs on the safe side).
+        // Our queen allows hunters more reach (queen_reach_bonus, queen_max_burst).
+        int const queen_bonus = (P.queen_rules && my_id <= 1) ? P.queen_reach_bonus : 0;
+        auto enemy_reaches = [&](Position q, int extra = 0) {
+            for (auto const& e : enemies) {
+                if (!e.is_head) continue;
+                int len = e.length;
+                for (EnemyHead const& m : g_enemy_heads)
+                    if (m.id == e.id) len = std::max(len, m.whole ? m.len : std::max(m.len, 4));
+                // One more than the count: a pearl on its way lengthens it,
+                // and a part of it may be out of sight.
+                int const reach = std::min((len + 3) / 4 + std::max(0, len - 2) + extra + queen_bonus,
+                                           queen_bonus > 0 ? P.reach_cap + P.queen_max_burst - 3 : P.reach_cap);
+                if (torus_dist(q.x, q.y, e.pos.x, e.pos.y, map_w, map_h) <= reach) return true;
+            }
+            return false;
+        };
+        // The crowned queen (2b) keeps out of reach at any length.
+        int const crown_round = P.queen_crown_round < 0 ? P.champ_elect_round : P.queen_crown_round;
+        bool const reach_rule = P.reach_min_len > 0 &&
+            (my_len >= P.reach_min_len ||
+             (P.queen_rules && my_id <= 1 && crown_round > 0 && round >= crown_round && my_len >= P.queen_crown_min_len));
         // The reported long enemy is gone from where it was: stop walking there.
         if (P.hunt_paths && g_long_enemy.round < round && ct.get_tile(g_long_enemy.pos) &&
             torus_dist(head_pos.x, head_pos.y, g_long_enemy.pos.x, g_long_enemy.pos.y, map_w, map_h) <= 2) {
@@ -1836,11 +2181,6 @@ int main() {
                 king_near_dir = a.dir;
             }
         }
-        // Merge crowns: in mazes the beacon stops at kelp and several dragons
-        // crown themselves (Slithery r490: 29, 29, 27, 23, 19). One that sees
-        // a longer ally (by 2+) feeds it instead.
-        bool const bigger_ally_seen = P.merge_visible && round >= P.feed_round && king_near_len >= my_len + 2 && king_near_len >= 6;
-        Position const bigger_ally = king_near;
         bool const champ_known = g_champ.fresh(round);
         // For the endgame a champion heard of in the last 60 rounds still
         // counts: it only grows. Trusting reports for 3 rounds (relayed at
@@ -1854,34 +2194,77 @@ int main() {
         // other dragon crowns itself.
         // (The server deals dragon 0 to either team, so the id alone says
         // who is a queen: ours if it is us, theirs if it is an enemy.)
-        bool const am_queen = P.queen_rules && my_id <= 1;
-        bool const queen_heard = P.queen_rules && champ_heard && g_champ.queen;
-        bool const may_trade_q = g_strat.may_trade(ct) && !am_queen;
-        // Rally (Profile::rally): only a dragon near the rally point may
-        // crown itself (one that already is keeps the crown).
-        static bool s_was_champion = false;
-        int const rally_d = (P.rally && g_rally.x != -1 && !g_rally_field.empty()) ? g_rally_field[head_idx] : -1;
-        bool const rally_ok = rally_d < 0 || s_was_champion || rally_d <= P.rally_radius;
-        bool const am_champion = am_queen ? round >= (P.queen_grow_round < 0 ? P.champ_elect_round : P.queen_grow_round)
-            : (round >= P.champ_elect_round && !bigger_ally_seen && !queen_heard && rally_ok &&
-               (!champ_heard || my_len > g_champ.len || (my_len == g_champ.len && (my_id & 0x3F) <= g_champ.id)));
-        if (am_champion && !am_queen && my_len >= 6) s_was_champion = true;
-        else if (!am_champion) s_was_champion = false;
+        // Crowned (queen_crown_round): from there the queen leaves the nest
+        // and is the champion like any long dragon of ours (it eats with its
+        // free steps, runs from heads, the feeders come to it). The longer
+        // living queen wins before anything else is counted: in 8 of 17
+        // ladder losses we had the longer dragon or the bigger team and a
+        // capped 2-10 long queen (or none) against a queen of 18-58 that
+        // was their champion.
+        bool const queen_dragon = P.queen_rules && my_id <= 1;
+        int const queen_crown_from = crown_round;
+        // (A queen shorter than queen_crown_min_len stays in the nest and is
+        // fed there: a 2-long one that took the crown on weakhold was walked
+        // into a dead end by the fallback step within 14 rounds.)
+        bool const queen_crowned = queen_dragon && queen_crown_from > 0 && round >= queen_crown_from &&
+                                   my_len >= P.queen_crown_min_len;
+        bool const am_queen = queen_dragon && !queen_crowned;
+        bool const queen_heard = P.queen_rules && (P.split_champion ? (g_queen_rep.id >= 0 && round - g_queen_rep.round <= P.champ_memory_rounds)
+                                                                    : (champ_heard && g_champ.queen));
+        // The record of our queen (split_champion: her own; else the shared one).
+        ChampionInfo const& qrep = P.split_champion ? g_queen_rep : g_champ;
+        bool const may_trade_q = g_strat.may_trade(ct) && !queen_dragon;
+        bool const am_champion = queen_dragon ||
+            (round >= P.champ_elect_round && (P.split_champion || !queen_heard) &&
+             // With the queen heard a standby champion must be worth keeping:
+             // on Trauma most of the team crowned itself (3-6 long, deaf to
+             // one another behind kelp) and nobody fed her.
+             (!queen_heard || my_len >= P.standby_min_len) &&
+             (!champ_heard || my_len > g_champ.len || (my_len == g_champ.len && (my_id & 0x3F) <= g_champ.id)));
         // Dying for the champion needs a fresh report: its beacon stops when
         // it dies, and feeders kept dying by whoever stood near its last spot.
-        // Endgame assassin: a short dragon with a fresh report of the enemy's
-        // long dragon much nearer than our champion walks there to trade
-        // heads with it (5a, by the real way: pursuit.hpp) instead of feeding.
-        bool const endgame_striker = P.endgame_strike && round >= P.feed_round && !am_champion && !am_queen && may_trade_q &&
-            my_len <= P.assassin_max_len && g_long_enemy.pos.x != -1 && g_long_enemy.len >= P.crown_strike_min_len &&
-            round - g_long_enemy.round <= (P.hunt_paths ? P.hunt_memory : P.assassin_sighting_age) &&
-            torus_dist(head_pos.x, head_pos.y, g_long_enemy.pos.x, g_long_enemy.pos.y, map_w, map_h) * P.endgame_strike_ratio <=
-                (champ_heard ? torus_dist(head_pos.x, head_pos.y, g_champ.pos.x, g_champ.pos.y, map_w, map_h) : 99);
-        bool const feeding = !endgame_striker && round >= P.feed_round && round <= LAST_FEED_ROUND && !am_champion && !am_queen && !g_macro.isolated_map_confirmed &&
-            ((round - g_champ.round <= P.feed_report_age &&
-              ((queen_heard && P.queen_feed) || (!queen_heard && g_champ.len >= my_len + 2 && g_champ.len >= 6)) &&
-              torus_dist(head_pos.x, head_pos.y, g_champ.pos.x, g_champ.pos.y, map_w, map_h) + g_champ.hops <= 499 - round - 4) ||
-             bigger_ally_seen);
+        // The queen is fed from queen_feed_from (in her nest, before any
+        // crown): the top teams' queens grow from r350 (27 by r400, 50-70 at
+        // the end) while ours, fed from the crown at 430, reached 14-23.
+        int const queen_feed_start = P.queen_feed_from > 0 ? P.queen_feed_from : queen_crown_from;
+        // Our queen in sight: remember where.
+        for (auto const& a : allies)
+            if (a.is_head && a.id <= 1) g_queen_last = {a.pos, round};
+        // Seeking the queen: from queen_feed_from a dragon that has not heard
+        // her beacon walks to where she was last seen or heard of, then to her
+        // spawn (the nest keeps near it), and feeds her once she is in sight.
+        // On Maze no dragon of ours heard her before r420: the beacon stops at
+        // kelp, and the team's champion record held a King instead.
+        Position queen_seek_goal(-1, -1);
+        // (From queen_feed_from every deaf dragon walked off to die: 44-58 v
+        // v135, team total 50 v 288 on Australia; from the map's feed_round
+        // 46-56, Portals (260) 0-6.)
+        if (P.queen_rules && P.queen_seek_from > 0 && round >= P.queen_seek_from && round <= LAST_FEED_ROUND &&
+            !queen_dragon && !queen_heard && !am_champion && !g_macro.isolated_map_confirmed) {
+            bool queen_seen = false;
+            for (auto const& a : allies) queen_seen |= a.is_head && a.id <= 1;
+            if (!queen_seen && g_queen_last.round >= 0 &&
+                torus_dist(head_pos.x, head_pos.y, g_queen_last.pos.x, g_queen_last.pos.y, map_w, map_h) <= 2)
+                g_queen_last.round = -1000;  // not there any more
+            int qx = -1, qy = -1;
+            if (g_queen_last.round >= 0) queen_seek_goal = g_queen_last.pos;
+            else if (g_strat.queen_home(qx, qy)) queen_seek_goal = Position(qx, qy);
+            if (queen_seek_goal.x != -1 &&
+                torus_dist(head_pos.x, head_pos.y, queen_seek_goal.x, queen_seek_goal.y, map_w, map_h) > 499 - round - 4)
+                queen_seek_goal = Position(-1, -1);
+        }
+        bool const queen_seek = queen_seek_goal.x != -1;
+        // Whom we feed: the queen while she is alive (split_champion: heard of
+        // within queen_alive_age), else the standby champion. Only when the
+        // queen is gone does the champion take her place.
+        bool const feed_queen = queen_heard && (!P.split_champion || round - g_queen_rep.round <= P.queen_alive_age);
+        ChampionInfo const& ftarget = feed_queen ? qrep : g_champ;
+        Position const feed_goal = queen_seek ? queen_seek_goal : ftarget.pos;
+        bool const feeding = queen_seek || (round >= (feed_queen && P.queen_feed_from > 0 ? std::min(P.feed_round, P.queen_feed_from) : P.feed_round) &&
+            round <= LAST_FEED_ROUND && !am_champion && !g_macro.isolated_map_confirmed &&
+            round - ftarget.round <= P.feed_report_age &&
+            ((feed_queen && queen_feed_start > 0 && round >= queen_feed_start) || (!feed_queen && round >= P.feed_round && g_champ.len >= my_len + 2 && g_champ.len >= 6)) &&
+            torus_dist(head_pos.x, head_pos.y, ftarget.pos.x, ftarget.pos.y, map_w, map_h) + ftarget.hops <= 499 - round - 4);
         // Not before the profile is settled: the general one would stand in for a map that turns the King off.
         bool const king_active = P.king && round >= P.king_from_round && g_strat.settled() && !g_macro.isolated_map_confirmed;
         bool const longer_ally_seen = king_near_len > my_len || (king_near_len == my_len && king_near_id < my_id);
@@ -1891,23 +2274,43 @@ int main() {
         // in sight where the King is off (Schooltime, Big Empty): our long
         // dragons were boxed in by our own swarm.
         bool const yield_active = king_active || (P.yield_to_champion && round >= P.champ_elect_round && !g_macro.isolated_map_confirmed);
+        // split_champion relays: the queen's report on N/S, the champion's on
+        // E/W (each standing in for the other when it has nothing).
+        auto split_relays = [&](std::array<uint64_t, 4>& out) {
+            uint64_t rq = 0, rc = 0;
+            if (queen_heard && qrep.fresh(round) && qrep.hops < P.queen_max_hops)
+                rq = encode_sonar_64(MSG_CHAMPION, qrep.id, qrep.pos.x, qrep.pos.y, qrep.len) | (static_cast<uint64_t>(qrep.hops + 1) << 10) |
+                     (1ull << 20) | (static_cast<uint64_t>(qrep.sos) << 24);
+            if (g_champ.id >= 0 && g_champ.fresh(round) && !g_champ.queen && g_champ.hops < CHAMP_MAX_HOPS)
+                rc = encode_sonar_64(MSG_CHAMPION, g_champ.id, g_champ.pos.x, g_champ.pos.y, g_champ.len) | (static_cast<uint64_t>(g_champ.hops + 1) << 10);
+            uint64_t const ns = rq ? rq : rc, ew = rc ? rc : rq;
+            out = {ns, ew, ns, ew};  // N, E, S, W
+        };
+        // The crown beacon for every turn, however it ends (see g_default_beam).
+        g_default_beam = 0;
+        g_default_dir.fill(0);
+        if (P.beacon_every_turn > 0 && (P.beacon_every_turn == 2 || queen_dragon) && !g_macro.isolated_map_confirmed) {
+            bool const qft = P.queen_rules && P.queen_seek_from > 0 && P.queen_feed_from > 0 && round >= P.queen_feed_from;
+            bool const cb = round >= P.champ_elect_round || (king_active && round % 2 == 0) ||
+                            (P.queen_rules && (queen_dragon || (queen_heard && (round % 2 == 0 || qft))));
+            int const max_hops = g_champ.queen ? P.queen_max_hops : CHAMP_MAX_HOPS;
+            if (cb && P.split_champion && !am_champion && !queen_dragon && !am_king)
+                split_relays(g_default_dir);
+            else if (cb && (am_champion || (am_king && !(queen_heard && qft)) || queen_dragon))
+                g_default_beam = encode_sonar_64(MSG_CHAMPION, my_id, head_pos.x, head_pos.y, my_len) | (static_cast<uint64_t>(queen_dragon) << 20);
+            else if (cb && g_champ.fresh(round) && g_champ.hops < max_hops)
+                g_default_beam = encode_sonar_64(MSG_CHAMPION, g_champ.id, g_champ.pos.x, g_champ.pos.y, g_champ.len) |
+                                 (static_cast<uint64_t>(g_champ.hops + 1) << 10) | (static_cast<uint64_t>(g_champ.queen) << 20);
+        }
         if (am_king || !yield_active || king_near_len < P.king_min_len || king_near_len <= my_len) king_near = Position(-1, -1);
         // Our queen in sight: everyone keeps clear of it, all game (7b).
-        bool queen_escort = false;
         Position our_queen_seen(-1, -1);
-        if (P.queen_rules && !am_queen) {
+        if (P.queen_rules && !queen_dragon) {
             for (auto const& a : allies)
                 if (a.is_head && a.id <= 1) {
                     our_queen_seen = a.pos;
                     if (P.queen_yield) { king_near = a.pos; king_near_dir = a.dir; }
                 }
-            if (our_queen_seen.x != -1 && P.queen_escort_weight > 0 && my_len <= P.queen_guard_max_len && my_units >= P.queen_escort_min_units) {
-                int const mine = torus_dist(head_pos.x, head_pos.y, our_queen_seen.x, our_queen_seen.y, map_w, map_h);
-                int nearer = 0;
-                for (auto const& a : allies)
-                    if (a.is_head && a.id > 1 && torus_dist(a.pos.x, a.pos.y, our_queen_seen.x, our_queen_seen.y, map_w, map_h) < mine) ++nearer;
-                queen_escort = nearer < 2;
-            }
         }
         // Ouroboros: late on and clearly ahead, the King stops hunting and
         // coils on its own tail to run the clock.
@@ -1954,14 +2357,26 @@ int main() {
             // one that also looks long.)
             int best_parts = 2;
             for (auto const& a : allies) {
-                if (!a.is_head || (a.id & 0x3F) != g_champ.id) continue;
+                if (!a.is_head || (a.id & 0x3F) != ftarget.id || feed_queen || queen_seek) continue;
                 int parts = 0;
                 for (auto const& b : allies) parts += (b.id == a.id);
                 if (parts > best_parts) { best_parts = parts; champ_head = a.pos; }
             }
+            // Our queen is known by her full id at any length (ids 64, 65, 128...
+            // alias hers in the beacon's 6 bits). The "looks long" test above
+            // never passed for a 2-3 long queen, so her feeders
+            // died beside other dragons 9-20+ tiles from her (v133 v the top
+            // teams: 3 of ~100 late feed deaths within 3 of her; she stayed
+            // 2 long while theirs grew to 30-96).
+            if (feed_queen || queen_seek)
+                for (auto const& a : allies)
+                    if (a.is_head && a.id <= 1) champ_head = a.pos;
         }
-        if (feeding && champ_head.x == -1) {
-            // ...else the visible allied head nearest its last report.
+        if (feeding && champ_head.x == -1 && !feed_queen && !queen_seek) {
+            // ...else the visible allied head nearest its last report (not
+            // for the queen: feeders died beside whatever longer dragon stood
+            // near her stale report, 104 of 153 late feed deaths 9+ from her;
+            // with her out of sight they walk on to the report, 6b).
             int best_d = g_champ.hops + 4;
             for (auto const& a : allies) {
                 if (!a.is_head) continue;
@@ -1975,7 +2390,6 @@ int main() {
             }
         }
         // ...else the longer ally in sight (merge crowns).
-        if (feeding && champ_head.x == -1 && bigger_ally_seen) champ_head = bigger_ally;
         // 2c. Local merge: the opp collapses ~20 small dragons into one late
         // champion (Portals: longest 4 at r400 -> 21 at r496). When the beacon
         // feed is off (no champion >= 6 heard of), a dragon still gives itself
@@ -2027,6 +2441,16 @@ int main() {
             }
         }
 
+        // Without a crown beacon, the turn's default beam carries what the
+        // general move (9) would have said: our share of the pearls, or the
+        // last enemy we know of (turns ending early used to say nothing).
+        if (P.default_info_beam && g_default_beam == 0) {
+            if (!my_voronoi_pearls.empty())
+                g_default_beam = encode_sonar_64(MSG_PEARL_BROADCAST, my_id, my_voronoi_pearls[0].x, my_voronoi_pearls[0].y, my_len);
+            else if (g_macro.last_enemy_sighting.x != -1 && round - g_macro.last_enemy_round <= 5)
+                g_default_beam = encode_sonar_64(MSG_ENEMY_ALERT, my_id, g_macro.last_enemy_sighting.x, g_macro.last_enemy_sighting.y, my_len);
+        }
+
         // -------------------------------------------------------------------
         // 3b. Squeeze (squeeze.hpp): close an enemy head's last exit with our
         // body (kelp-hugging heads, pocket mouths). Ahead of the routine
@@ -2068,22 +2492,8 @@ int main() {
             required_split_len = std::min(required_split_len, 4);
 
         bool const is_isolated_king = (g_macro.isolated_map_confirmed && round >= 380 && my_id == lowest_friendly_id);
-        // Crowding gate: a child born into a pocket already full of our own
-        // dragons just boxes itself (and its siblings) in against the kelp.
-        // Once expansion is under way, hold the split and keep growing until
-        // the parent has moved somewhere with room (opp spreads heads wider).
-        // Stronghold only: its kelp pockets are where this pays (c24).
-        bool crowded = false;
-        if (g_strat.on_map("stronghold") && my_units >= 10) {
-            int heads_near = 0, parts_near_tail = 0;
-            for (const auto& a : allies) {
-                if (a.is_head && torus_dist(head_pos.x, head_pos.y, a.pos.x, a.pos.y, map_w, map_h) <= 3) heads_near++;
-                if (my_tail_pos.x != -1 && torus_dist(my_tail_pos.x, my_tail_pos.y, a.pos.x, a.pos.y, map_w, map_h) <= 2) parts_near_tail++;
-            }
-            crowded = (2 * heads_near + parts_near_tail >= 6);
-        }
 
-        bool const allow_split = (!is_isolated_king && !crowded && !(am_champion && (round >= P.feed_round || am_queen)) && !am_king && !feeding && my_units < P.max_units && round <= P.split_until_round);
+        bool const allow_split = (!is_isolated_king && !(am_champion && (round >= P.feed_round || queen_dragon)) && !am_king && !feeding && my_units < P.max_units && round <= P.split_until_round);
 
 
         // A child born on a portal mouth has not announced it yet (portal
@@ -2114,8 +2524,26 @@ int main() {
         if (P.pocket_crowd < 1.0 && g_strat.portal_pocket(head_pos.x, head_pos.y))
             for (auto const& a : allies)
                 if (a.is_head && g_strat.same_landing(head_pos, a.pos)) pocket_shared = true;
+        // Crowd gate: no growth split where our own dragons already fill the
+        // water in sight (edge mazes: ~900 splits a game, the 2-long pieces
+        // boxed and dead within turns, half of each lost every time).
+        bool crowded = false;
+        if (P.split_max_density < 1.0) {
+            int water = 0, ours = 0;
+            for (Tile const& tile : ct.get_tiles()) {
+                ++water;
+                DragonPart const* part = tile.get_dragon();
+                if (part && part->get_team() == ct.get_team()) ++ours;
+            }
+            crowded = water > 0 && ours >= P.split_max_density * water;
+        }
+        // Growers: from grow_from_round one dragon in grow_one_in keeps what
+        // it eats (the top three's longest is 10-13 at r300 and 18-27 at
+        // r400; with every worker splitting at 4 ours was 6-7 and 8-9, and
+        // with both queens dead the longest dragon decides).
+        bool const grower = P.grow_from_round > 0 && round >= P.grow_from_round && P.grow_one_in > 0 && my_id % P.grow_one_in == 0 && !am_queen;
         bool const may_grow_split = allow_split && my_len >= required_split_len && ct.can_split(2) && !tail_on_portal &&
-                                    body_known && !(P.pocket_no_split && g_strat.portal_pocket(head_pos.x, head_pos.y)) && !pocket_shared;
+                                    body_known && !pocket_shared && !crowded && !grower && !(am_queen && P.queen_forage);
         // The pocket test floods a region for every segment: it was 85% of a
         // turn's CPU outside the look-ahead, so only a split about to happen
         // pays for it.
@@ -2134,7 +2562,6 @@ int main() {
         // Split gate for the replay tag: the first rule that held it back.
         g_gate = my_len < 4 ? 's'
                : am_king || am_champion || feeding ? 'K'
-               : crowded ? 'C'
                : my_units >= P.max_units ? 'U'
                : round > P.split_until_round || is_isolated_king ? 'R'
                : my_len < required_split_len ? 'L'
@@ -2149,7 +2576,29 @@ int main() {
         // double each turn; peeling 2 at a time is linear (Slithery: its 25
         // was ~20 dragons by r3, ours still peeling 23, 21, 19...).
         int const child_len = (P.halve_split_min_len > 0 && my_len >= P.halve_split_min_len && round < P.halve_split_until) ? my_len / 2 : 2;
-        if (child_exit && ct.can_split(child_len)) {
+        // The child needs a walk on too (P.split_child_walk moves, 0: off):
+        // born at our tail facing away, 7% of our accidental deaths were
+        // growth-split children with no way out from their first turn.
+        bool child_walk_ok = true;
+        if (child_exit && P.split_child_walk > 0 && P.timed_space > 0 && traced >= my_len && my_len >= 4) {
+            Position const tail = my_body[my_len - 1];
+            Tile const* tt = ct.get_tile(tail);
+            int deepest = 0;
+            for (Direction d : Direction::get_direction_list()) {
+                if (!tt || !tt->get_edge(d).is_passable() || g_macro.is_kelp(tail, d)) continue;
+                if (tt->get_edge(d).is_portal()) { deepest = P.split_child_walk; break; }
+                Position n = tail.add_dir(d);
+                n = Position(((n.x % map_w) + map_w) % map_w, ((n.y % map_h) + map_h) % map_h);
+                bool mine = false;
+                for (int k = 0; k < my_len && !mine; ++k) mine = my_body[k] == n;
+                Tile const* nt = ct.get_tile(n);
+                if (mine || (nt && nt->get_dragon())) continue;
+                deepest = std::max(deepest, walk_depth(n, d, P.split_child_walk, child_len, tail, child_len));
+            }
+            child_walk_ok = deepest >= P.split_child_walk;
+            if (!child_walk_ok) g_gate = 'W';
+        }
+        if (child_exit && child_walk_ok && ct.can_split(child_len)) {
             g_site = 1831;
             turn_split(ct, child_len);
             uint64_t p_msg = encode_sonar_64(MSG_PEARL_CLAIM, my_id, head_pos.x, head_pos.y, my_len - child_len);
@@ -2250,6 +2699,21 @@ int main() {
         bool const assassin = round >= P.assassin_from_round && my_units >= P.assassin_min_units &&
                               my_len <= P.assassin_max_len && !am_king && !am_champion && !feeding && may_trade_q;
         auto hunt_target = [&](DragonScan const& e) {
+            // trade_strict: only their queen, a head massively longer than us,
+            // or drops a teammate reaches first (no "2 longer", no local edge).
+            if (P.trade_strict) {
+                if (P.queen_rules && e.id <= 1) return true;
+                if (e.length >= my_len + P.trade_strict_gain) return true;
+            // A short dragon on a longer one (the top three start twice our
+            // head-to-heads, 2.9 long on our 3.3-3.9).
+            if (P.trade_short_len > 0 && my_len <= P.trade_short_len && e.length > my_len) return true;
+                int ally_reach = 99, enemy_reach = 99;
+                for (auto const& a : allies)
+                    if (a.is_head) ally_reach = std::min(ally_reach, torus_dist(a.pos.x, a.pos.y, e.pos.x, e.pos.y, map_w, map_h));
+                for (auto const& o : enemies)
+                    if (o.is_head && o.id != e.id) enemy_reach = std::min(enemy_reach, torus_dist(o.pos.x, o.pos.y, e.pos.x, e.pos.y, map_w, map_h));
+                return ally_reach <= P.trade_pickup_reach && ally_reach < enemy_reach;
+            }
             if (e.length >= my_len + P.trade_up_gain) return true;
             // Queen's guard: an enemy head near our queen is always worth a head.
             if (our_queen_seen.x != -1 && P.queen_guard_reach > 0 &&
@@ -2277,54 +2741,169 @@ int main() {
             return false;
         };
 
+        // Our queen hunted: enemy heads near her (seen, or reported by the team).
+        bool queen_hunted = false;
+        if (queen_dragon && P.queen_sos_reach > 0) {
+            int near = 0;
+            for (auto const& e : enemies)
+                if (e.is_head && torus_dist(e.pos.x, e.pos.y, head_pos.x, head_pos.y, map_w, map_h) <= P.queen_sos_reach) ++near;
+            for (EnemyIntel const& r : g_intel)
+                if (r.pos.x >= 0 && round - r.round <= 2 && !ct.get_tile(r.pos) &&
+                    torus_dist(r.pos.x, r.pos.y, head_pos.x, head_pos.y, map_w, map_h) <= P.queen_sos_reach) ++near;
+            queen_hunted = near >= 1;
+        }
+        bool const sos_heard = !queen_dragon && queen_heard && qrep.sos && round - qrep.round <= 3;
+        // Our queen's head, seen or heard of lately (guards and their strikes).
+        Position queen_at = our_queen_seen;
+        // (Her beacon is relayed every other round and stops at the first body:
+        // a report 3 rounds old was all most of the team ever had.)
+        if (queen_at.x == -1 && queen_heard && round - qrep.round <= P.queen_guard_heard_age && qrep.hops <= 3) queen_at = qrep.pos;
+
         // -------------------------------------------------------------------
-        // 5. Targeted Kamikaze Assassin (Small Drone vs. Enemy >= 4)
+        // 5t. Trade strike: land on an enemy head this turn (both die, each
+        // drops ceil(L / 2) pearls) with the free steps and then a segment a
+        // step, a pearl on the way paying one, whenever it is worth more
+        // than what we lose. Their lengths come from the whole team (intel),
+        // so a long dragon of ours trades into a longer one, their queen, or
+        // late on their longest; short ones trade up as before. Never the
+        // queen, the King or the champion.
         // -------------------------------------------------------------------
-        if (may_trade_q && my_len <= 3 && !enemies.empty()) {
-            bool sprint_killed = false;
-
-            for (Direction d1 : Direction::get_direction_list()) {
-                if (d1 == current_facing.get_opposite()) continue;
-                if (cur_head_tile && !cur_head_tile->get_edge(d1).is_passable()) continue;
-                if (cur_head_tile && cur_head_tile->get_edge(d1).is_portal()) continue;
-                if (g_macro.is_kelp(head_pos, d1)) continue;
-
-                Position step1 = head_pos.add_dir(d1);
-                Tile const* t1 = ct.get_tile(step1);
-                if (!t1 || t1->get_dragon()) continue;
-
-                for (Direction d2 : Direction::get_direction_list()) {
-                    if (d2 == d1.get_opposite()) continue;
-                    if (!t1->get_edge(d2).is_passable()) continue;
-                    if (t1->get_edge(d2).is_portal()) continue;
-                    if (g_macro.is_kelp(step1, d2)) continue;
-
-                    Position step2 = step1.add_dir(d2);
-
-                    for (auto const& e : enemies) {
-                        // Supported sprint trade (cheji bt, 2122 elo, beat us 10-0):
-                        // 29% of its trades sprinted in, and 71% had one of its
-                        // heads within 4 to eat the drops (ours 52%); it ate
-                        // 78 trade drops a game to our 30. Only a trade that
-                        // pays (hunt_target: an up-trade, or our head nearer the
-                        // drops than any of theirs).
-                        bool const want = P.kamikaze_sprint ? (e.length >= 4 || e.length > my_len)
-                                                            : (P.support_sprint_trade && hunt_target(e));
-                        if (e.is_head && want) {
-                            if (step2 == e.pos) {
-                                g_site = 1966;
-                                turn_moves(ct, {d1, d2});
-                                finish_turn(ct);
-                                sprint_killed = true;
-                                break;
+        if (P.trade_strike && may_trade_q && !am_king && !am_champion && my_len >= 2 && (!enemies.empty() || P.intel_blitz)) {
+            int const free_now = (my_len + 3) / 4;
+            int const max_k = std::min(P.trade_strike_max_steps, free_now + my_len - 2 + 4);
+            // Their longest known lately (intel), for the endgame term.
+            int their_best = 0;
+            for (EnemyIntel const& r : g_intel)
+                if (r.round >= round - 40) their_best = std::max(their_best, r.len);
+            for (auto const& e : enemies) if (e.is_head) their_best = std::max(their_best, e.length);
+            int const our_best = std::max(my_len, champ_heard ? g_champ.len : 0);
+            // Shortest paths over free tiles we can see (portals followed).
+            struct Node { Position p; int prev; Direction d; int k; int pearls; };
+            std::vector<Node> nodes{{head_pos, -1, current_facing, 0, 0}};
+            double best_v = P.trade_min_gain;
+            int best_node = -1, best_target_dir = -1;
+            for (std::size_t qi = 0; qi < nodes.size(); ++qi) {
+                Node const cur = nodes[qi];
+                if (cur.k >= max_k) continue;
+                for (Direction d : Direction::get_direction_list()) {
+                    if (d == cur.d.get_opposite()) continue;
+                    Position nx;
+                    if (!graph_step(ct, cur.p, d, nx)) continue;
+                    Tile const* t = ct.get_tile(nx);
+                    if (!t || nx == head_pos) continue;
+                    int const k = cur.k + 1;
+                    if (DragonPart const* occ = t->get_dragon()) {
+                        if (occ->get_team() == ct.get_team() || !occ->is_head()) continue;
+                        // Paid steps: past the free ones, each pearl eaten pays one.
+                        int const paid = std::max(0, k - free_now - cur.pearls);
+                        if (paid > my_len - 2) continue;
+                        int le = 0;
+                        for (auto const& e : enemies) if (e.id == occ->get_id()) le = std::max(le, e.length);
+                        // A strike on an over-estimate is a pure loss, and the strike picks
+                        // exactly those (a 5-long sprinted into a 2-long it took for 6: the
+                        // shared record's slot is the id mod 64). Count what we see; a
+                        // record adds to it only when two rounds old at most and from
+                        // where this head could have been.
+                        if (P.strike_sure_len) {
+                            int seen = 0;
+                            for (auto const& p : seen_len) if (p.first == occ->get_id()) seen = p.second;
+                            EnemyIntel const& r = g_intel[static_cast<std::size_t>(occ->get_id() & 63)];
+                            bool const fresh = r.pos.x >= 0 && round - r.round <= 2 && round - r.len_round <= 2 &&
+                                torus_dist(r.pos.x, r.pos.y, nx.x, nx.y, map_w, map_h) <= 2 * (round - r.round) + 1;
+                            le = fresh ? std::max(seen, std::min(le, r.len)) : seen;
+                        }
+                        int const lm = my_len + cur.pearls - paid;  // ours when the heads meet
+                        // The segments paid for the sprint are lost as well (they were
+                        // counted as a saving: a 9-long sprinted 7 steps into a 2-long).
+                        double v = le - lm - (P.strike_count_paid ? paid : 0);
+                        // The drops go to whichever side has the next head nearer.
+                        int ally_d = 99, enemy_d = 99;
+                        for (auto const& a : allies)
+                            if (a.is_head) ally_d = std::min(ally_d, torus_dist(a.pos.x, a.pos.y, nx.x, nx.y, map_w, map_h));
+                        for (auto const& o : enemies)
+                            if (o.is_head && o.id != occ->get_id()) enemy_d = std::min(enemy_d, torus_dist(o.pos.x, o.pos.y, nx.x, nx.y, map_w, map_h));
+                        // trade_drop_guard: heads the team reported just out of our
+                        // sight count too, and drops we are not first to are a full
+                        // loss (sprint strikes kept only 65% of their drops, enemy-
+                        // started trades 43%).
+                        if (P.trade_drop_guard)
+                            for (int s = 0; s < 64; ++s) {
+                                EnemyIntel const& r = g_intel[static_cast<std::size_t>(s)];
+                                if (r.pos.x < 0 || round - r.round > 2 || ct.get_tile(r.pos) || s == (occ->get_id() & 63)) continue;
+                                enemy_d = std::min(enemy_d, torus_dist(r.pos.x, r.pos.y, nx.x, nx.y, map_w, map_h) - (round - r.round));
+                            }
+                        double const drops = (le + 1) / 2 + (lm + 1) / 2;
+                        if (ally_d < enemy_d) v += 0.5 * drops;
+                        else if (P.trade_drop_guard) v -= drops;
+                        else if (enemy_d < ally_d) v -= 0.5 * drops;
+                        if (P.queen_rules && occ->get_id() <= 1) v += P.trade_queen_value;
+                        // Late on their longest decides the tiebreak, unless ours is well ahead.
+                        if (round >= P.trade_endgame_round && le >= 6 && le >= their_best - 2 && le + 4 >= our_best) v += le;
+                        if (queen_at.x != -1 && torus_dist(nx.x, nx.y, queen_at.x, queen_at.y, map_w, map_h) <= P.queen_guard_reach &&
+                            (P.trade_guard_max_len <= 0 || my_len <= P.trade_guard_max_len))
+                            v += P.trade_guard_value;
+                        // A feeder was going to die beside the champion anyway: but there its
+                        // length feeds the champion, here it is thrown at a 2-long (36 of 43
+                        // long-on-short rams in 52 server games were this strike, most by feeders).
+                        if (feeding && P.strike_feeder_free) v += lm;
+                        v -= 0.05 * k;
+#ifdef MOVE_DEBUG
+                        if (v > best_v) std::snprintf(g_dbg, sizeof g_dbg, "TS le%d lm%d paid%d k%d ad%d ed%d v%.1f id%d", le, lm, paid, k, ally_d, enemy_d, v, occ->get_id());
+#endif
+                        if (v > best_v) {
+                            best_v = v;
+                            best_node = static_cast<int>(qi);
+                            best_target_dir = dir_slot(d);
+                        }
+                        continue;
+                    }
+                    bool seen_before = false;
+                    for (Node const& o : nodes) if (o.p == nx) { seen_before = true; break; }
+                    if (seen_before) continue;
+                    nodes.push_back({nx, static_cast<int>(qi), d, k, cur.pearls + (t->has_pearl() ? 1 : 0)});
+                }
+            }
+            // Blitz: a head a teammate (or we) saw last round just beyond our
+            // sight, one step past a tile our search reached. It may have
+            // moved: the trade counts half.
+            if (P.intel_blitz) {
+                for (int s = 0; s < 64; ++s) {
+                    EnemyIntel const& r = g_intel[static_cast<std::size_t>(s)];
+                    if (r.pos.x < 0 || round - r.round > 1 || ct.get_tile(r.pos) || r.len < 2) continue;
+                    for (std::size_t qi = 0; qi < nodes.size(); ++qi) {
+                        Node const& cur = nodes[qi];
+                        if (cur.k + 1 > max_k) continue;
+                        for (Direction d : Direction::get_direction_list()) {
+                            if (d == cur.d.get_opposite()) continue;
+                            Position nx;
+                            if (!graph_step(ct, cur.p, d, nx) || !(nx == r.pos)) continue;
+                            int const k = cur.k + 1;
+                            int const paid = std::max(0, k - free_now - cur.pearls);
+                            if (paid > my_len - 2) continue;
+                            int const lm = my_len + cur.pearls - paid;
+                            double v = r.len - lm;
+                            if (r.queen && P.queen_rules) v += P.trade_queen_value;
+                            if (round >= P.trade_endgame_round && r.len >= 6 && r.len >= their_best - 2 && r.len + 4 >= our_best) v += r.len;
+                            v = 0.5 * v - 0.05 * k;
+                            if (v > best_v) {
+                                best_v = v;
+                                best_node = static_cast<int>(qi);
+                                best_target_dir = dir_slot(d);
                             }
                         }
                     }
-                    if (sprint_killed) break;
                 }
-                if (sprint_killed) break;
             }
-            if (sprint_killed) continue;
+            if (best_node >= 0) {
+                std::vector<Direction> path{Direction::get_direction_list()[best_target_dir]};
+                for (int n = best_node; nodes[n].prev >= 0; n = nodes[n].prev) path.push_back(nodes[n].d);
+                std::reverse(path.begin(), path.end());
+                if (path.size() == 1) (g_site = 5300, turn_move)(ct, path[0]);
+                else (g_site = 5301, turn_moves)(ct, path);
+                g_just_exited_portal_id = -1;
+                finish_turn(ct);
+                continue;
+            }
         }
 
         // -------------------------------------------------------------------
@@ -2342,23 +2921,13 @@ int main() {
         int const hunt_age = P.hunt_paths ? P.hunt_memory : P.assassin_sighting_age;
         // The enemy queen: any of ours but our own queen trades into it on
         // sight (a dead queen counts as length 0).
-        if (P.queen_rules && P.queen_strike && !am_queen && !am_king && my_units >= 2) {
+        if (P.queen_rules && P.queen_strike && !queen_dragon && !am_king && my_units >= 2) {
             for (auto const& e : enemies) {
                 if (e.is_head && e.id <= 1) {
                     crown_target = e.pos;
                     crown_target_seen = true;
                     note_long_enemy(e.pos, 60, round);
                 }
-            }
-        }
-        // Queen's guard: an enemy head within queen_guard_reach of our queen
-        // is struck the same way (the nearest to her first).
-        if (!crown_target_seen && P.queen_rules && our_queen_seen.x != -1 && P.queen_guard_reach > 0 && !am_king && my_units >= 3 && my_len <= P.queen_guard_max_len) {
-            int best = 99;
-            for (auto const& e : enemies) {
-                if (!e.is_head) continue;
-                int const dq = torus_dist(e.pos.x, e.pos.y, our_queen_seen.x, our_queen_seen.y, map_w, map_h);
-                if (dq <= P.queen_guard_reach && dq < best) { best = dq; crown_target = e.pos; crown_target_seen = true; }
             }
         }
         if (!crown_target_seen && P.crown_strike_round > 0 && round >= P.crown_strike_round && !am_king && !am_champion && !feeding &&
@@ -2420,7 +2989,7 @@ int main() {
         // they are lower bounds and the trade is never worse than even. Only
         // expendable dragons strike: a long one is likely our champion.
         // -------------------------------------------------------------------
-        if (may_trade_q && my_len >= 2 && my_len <= 5 && !enemies.empty()) {
+        if (may_trade_q && my_len >= 2 && my_len <= 5 && !enemies.empty() && !(P.trade_drop_guard && P.trade_strike)) {
             std::vector<std::pair<int, int>> elen;  // (id, visible parts)
             for (auto const& e : enemies) {
                 bool found = false;
@@ -2477,10 +3046,38 @@ int main() {
         // within queen_escape_reach it runs: the free steps (ceil(L / 4))
         // that end furthest from every enemy head in sight.
         // -------------------------------------------------------------------
+        // Enemy heads teammates reported lately that we cannot see ourselves.
+        std::vector<EnemyHead> intel_threats;
+        if (P.enemy_intel && queen_dragon) {
+            for (int i = 0; i < 64; ++i) {
+                EnemyIntel const& r = g_intel[static_cast<std::size_t>(i)];
+                if (r.pos.x < 0 || round - r.round > P.queen_intel_age || r.len < 2 || ct.get_tile(r.pos)) continue;
+                intel_threats.push_back({i, r.pos, r.len, r.round, r.exact});
+            }
+        }
+        // Leash: the queen keeps within queen_leash steps of where she started
+        // (test4's and Computers' queens average 6-7 from spawn and live; ours
+        // averaged 10.5, used twice the ground and died 17-34 away).
+        if (queen_dragon && P.queen_leash > 0) {
+            if (g_queen_spawn.x == -1) g_queen_spawn = head_pos;
+            if (g_queen_home.empty() || round % 50 == 0)
+                pursuit::hunt_field(ChamberWorld{ct}, map_w, map_h, g_queen_spawn, 60, g_queen_home);
+        }
         static bool s_prisoner_queen = false;  // a queen that starts long (PD, Autarky, Slithery: in a dead end)
         if (am_queen && round == 0 && my_len > P.queen_nest_max_start) s_prisoner_queen = true;
+        // Once the opening has shed her down to nest size she is a queen like
+        // any other (Slithery: 26 long at the start, 7-10 long as a worker,
+        // boxed in our crowd and dead at r177-418 in 6 of 10 ladder losses).
+        if (s_prisoner_queen && round >= 1 && P.prisoner_release_len > 0 && my_len <= P.prisoner_release_len) s_prisoner_queen = false;
         int const queen_cap_until = P.queen_cap_until < 0 ? P.feed_round : P.queen_cap_until;
-        int const queen_cap = round >= P.queen_final_round ? 0 : round < queen_cap_until ? P.queen_len_cap : P.queen_late_cap;
+        int const queen_cap = (round >= P.queen_final_round || (crown_round > 0 && round >= crown_round) || (P.queen_feed_from > 0 && round >= P.queen_feed_from)) ? 0 : round < queen_cap_until ? std::max(P.queen_len_cap, P.queen_snowball_len) : P.queen_late_cap;
+        // Snowball: early on the queen eats her way to queen_snowball_len (three
+        // free steps a turn from 9), pulled harder by the pearls she sees.
+        double const queen_hunger_mult = (P.queen_snowball_len > 0 && my_len < P.queen_snowball_len && round < queen_cap_until) ? P.queen_snowball_pull : 1.0;
+        // A pocket of the known map (one door) too small for the queen's body.
+        auto const queen_pocket_trap = [&](Position land) {
+            return !g_pockets.empty() && g_pockets[to_idx(land.x, land.y, map_w)] < my_len + 3;
+        };
         // Flight (pursuit.hpp): with a hunter in reach the queen plays its
         // next turns forward against every enemy head it knows of and takes
         // the steps of the line that keeps it clear longest. The nest below
@@ -2497,6 +3094,8 @@ int main() {
             if (g_macro.last_enemy_sighting.x != -1 && round - g_macro.last_enemy_round <= P.queen_search_memory &&
                 !ct.get_tile(g_macro.last_enemy_sighting))
                 threats.push_back({g_macro.last_enemy_sighting, 4, std::min(round - g_macro.last_enemy_round + 1, 3)});
+            // Heads the team reported, with their real lengths (out of our sight).
+            for (EnemyHead const& h : intel_threats) threats.push_back({h.pos, h.len, round - h.round});
             std::vector<Position> blocked, ally_heads, pearls_seen;
             for (auto const& tile : ct.get_tiles()) {
                 DragonPart const* part = tile.get_dragon();
@@ -2507,10 +3106,15 @@ int main() {
                 if (tile.has_pearl()) pearls_seen.push_back(tile.get_position());
             }
             pursuit::Config cfg;
+            cfg.room_vs_len = P.flee_room_len;
             cfg.turns = P.queen_search_turns;
             cfg.min_enemy_len = 2;
+            // A hunter after a queen spends its whole body, and a pearl on its
+            // way pays a step more (v the top three 15 of 28 heads that killed
+            // ours came 3-8 steps; the model allowed 3 paid).
+            cfg.burst_bonus = P.queen_reach_bonus;
+            cfg.max_burst = P.queen_max_burst;
             cfg.free_steps = std::min(3, (my_len + 3) / 4);
-            cfg.paid_steps = std::clamp(my_len - 3, 0, P.queen_search_paid);
             cfg.w_pearl = (queen_cap <= 0 || my_len < queen_cap + P.queen_cap_slack - 1) ? 400.0 : -200.0;
             if (!g_pockets.empty() && P.queen_trap_weight > 0) {
                 cfg.pockets = &g_pockets;
@@ -2521,6 +3125,13 @@ int main() {
                 cfg.exits = &g_exits;
                 cfg.w_narrow = P.queen_corridor_penalty;
             }
+            if (P.queen_leash > 0 && !g_queen_home.empty()) {
+                cfg.home = &g_queen_home;
+                cfg.leash = P.queen_leash;
+                cfg.w_leash = P.queen_leash_flight;
+            }
+            // Hunted, she runs to her team (alone she was caught by 3-8 heads).
+            cfg.w_friend = P.queen_friend_weight;
             if (!threats.empty()) {
                 pursuit::Result const fr = pursuit::flee(ChamberWorld{ct}, map_w, map_h, room_body, blocked, ally_heads,
                                                          pearls_seen, threats, cfg);
@@ -2624,18 +3235,12 @@ int main() {
         // water around it, clear of enemy heads and of our own bodies, and
         // eats what lies on the way (below its cap). No portals, no splits,
         // no dead ends: a living 3-long queen beats every dead one.
-        if (am_queen && P.queen_nest && !s_prisoner_queen) {
+        if (am_queen && P.queen_nest && !P.queen_forage && !s_prisoner_queen) {
             std::vector<Position> pearls_seen;
             for (auto const& tile : ct.get_tiles())
                 if (tile.has_pearl()) pearls_seen.push_back(tile.get_position());
             bool const hungry = queen_cap <= 0 || my_len < queen_cap + P.queen_cap_slack - 1;
             auto const dir_list = Direction::get_direction_list();
-            // Allies with six or more parts in sight.
-            auto long_ally = [&](int id) {
-                int parts = 0;
-                for (auto const& a : allies) parts += a.id == id;
-                return parts >= 6;
-            };
             double best_score = -1e18;
             int best_i = -1;
             for (int i = 0; i < 4; ++i) {
@@ -2695,25 +3300,27 @@ int main() {
                     int const sd = torus_dist(nx.x, nx.y, g_macro.last_enemy_sighting.x, g_macro.last_enemy_sighting.y, map_w, map_h);
                     if (sd < P.queen_alert_reach) sc -= 6000.0 * (P.queen_alert_reach - sd);
                 }
-                for (auto const& a : allies) {
-                    int const adist = torus_dist(nx.x, nx.y, a.pos.x, a.pos.y, map_w, map_h);
-                    if (adist <= 1) sc -= 2500.0;
-                    // Our own crowd smothers it (dead at round 496 inside the
-                    // coils of our 56-long champion, the enemy queen long gone).
-                    if (adist <= 3) sc -= P.queen_crowd_weight;
-                    // A long body of ours is a moving wall: twice the queen
-                    // died in the last 20 rounds shut between the champion
-                    // and the kelp with the enemy queen long dead.
-                    if (adist <= 3 && long_ally(a.id)) sc -= P.queen_long_ally_weight;
+                // Every head the team reported, by how far it can come (its
+                // free steps and a burst, plus a step a round since).
+                for (EnemyHead const& h : intel_threats) {
+                    int const reach = std::min((h.len + 3) / 4 + std::max(0, h.len - 2), 8) + (round - h.round);
+                    int const hd = torus_dist(nx.x, nx.y, h.pos.x, h.pos.y, map_w, map_h);
+                    if (hd <= reach + 2) sc -= P.queen_intel_weight * (reach + 3 - hd);
                 }
+                for (auto const& a : allies)
+                    if (torus_dist(nx.x, nx.y, a.pos.x, a.pos.y, map_w, map_h) <= 1) sc -= 2500.0;
                 if (hungry) {
-                    if (nt->has_pearl()) sc += 9000.0;
+                    if (nt->has_pearl()) sc += 9000.0 * queen_hunger_mult;
                     int pd = 99;
                     for (Position const& pp : pearls_seen) pd = std::min(pd, torus_dist(nx.x, nx.y, pp.x, pp.y, map_w, map_h));
-                    if (pd <= 4) sc += 900.0 * (5 - pd);
+                    if (pd <= 4) sc += 900.0 * (5 - pd) * queen_hunger_mult;
                 }
                 int const ad = g_strat.away_dist_at(nx);
                 if (ad >= 0) sc += P.queen_home_pull * std::min(ad, P.queen_home_cap);
+                if (P.queen_leash > 0 && !g_queen_home.empty()) {
+                    int const hd = g_queen_home[static_cast<std::size_t>(to_idx(nx.x, nx.y, map_w))];
+                    if (hd > P.queen_leash) sc -= P.queen_leash_weight * (std::min(hd, 60) - P.queen_leash);
+                }
                 if (d == current_facing) sc += 200.0;
                 // A pocket of the map (one door: sealed by whoever stands in it).
                 if (!g_pockets.empty() && P.queen_trap_weight > 0)
@@ -2738,7 +3345,7 @@ int main() {
                     if (d == current_facing.get_opposite() || !cur_head_tile->get_edge(d).is_passable() ||
                         !cur_head_tile->get_edge(d).is_portal() || !graph_step(ct, head_pos, d, land)) continue;
                     if (portal_exit_blocked(ct, head_pos, d) || portal_warned(ct, head_pos, d, my_len, map_w, map_h)) continue;
-                    if (!g_pockets.empty() && g_pockets[to_idx(land.x, land.y, map_w)] < my_len + 3) continue;
+                    if (queen_pocket_trap(land)) continue;
                     best_i = i;
                 }
             }
@@ -2758,11 +3365,17 @@ int main() {
         // able to stand on ours within long_flee_margin turns it plays its
         // next turns forward (pursuit.hpp) and takes its free steps away.
         // -------------------------------------------------------------------
-        if (P.long_flee_min_len > 0 && !am_queen && my_len >= P.long_flee_min_len && !feeding) {
+        // Shorter ones too once a head already reaches them (reach rule): one
+        // step never gets clear (v122: 80 of 203 rams came after the fallback
+        // step with every move in reach), the free steps and a paid one do.
+        bool const in_reach_now = reach_rule && P.reach_flee && enemy_reaches(head_pos);
+        if (P.long_flee_min_len > 0 && !am_queen && (my_len >= P.long_flee_min_len || in_reach_now) && !feeding) {
             std::vector<pursuit::Threat> threats;
             for (EnemyHead const& m : g_enemy_heads)
                 if (round - m.round <= P.long_flee_memory)
                     threats.push_back({m.pos, m.whole ? m.len : std::max(m.len, 4), round - m.round});
+            for (EnemyHead const& h : intel_threats)
+                if (round - h.round <= P.long_flee_memory) threats.push_back({h.pos, h.len, round - h.round});
             if (!threats.empty()) {
                 std::vector<Position> blocked, ally_heads, pearls_seen;
                 for (auto const& tile : ct.get_tiles()) {
@@ -2777,9 +3390,15 @@ int main() {
                     if (tile.has_pearl()) pearls_seen.push_back(tile.get_position());
                 }
                 pursuit::Config cfg;
+            cfg.room_vs_len = P.flee_room_len;
                 cfg.turns = P.long_flee_turns;
                 cfg.min_enemy_len = 2;
+                if (queen_dragon) {  // the crowned queen, likewise
+                    cfg.burst_bonus = P.queen_reach_bonus;
+                    cfg.max_burst = P.queen_max_burst;
+                }
                 cfg.free_steps = std::min(3, (my_len + 3) / 4);
+                if (in_reach_now) cfg.paid_steps = std::clamp(my_len - 4, 0, P.reach_flee_paid);
                 cfg.tail_fixed = room_traced < my_len;
                 // Clear by two turns is clear enough: past that it eats.
                 cfg.margin_cap = 2;
@@ -2804,79 +3423,6 @@ int main() {
         }
 
         // -------------------------------------------------------------------
-        // 5h. Hoover: a long dragon has ceil(L / 4) free steps a turn (a 40
-        // moves 10), far more than the sprint search below looks ahead. It
-        // walks to the nearest pearl in sight, then the next, while free
-        // steps remain, and takes the path if it eats at least hoover_min
-        // pearls. Feeders' drops lie in rows beside the champion: this is
-        // how it eats them before the enemy does.
-        // -------------------------------------------------------------------
-        if (P.hoover_min > 0 && (my_len + 3) / 4 >= 3 && !feeding && (P.free_sprint || am_champion)) {
-            int const budget = std::min((my_len + 3) / 4, P.hoover_steps);
-            std::vector<Direction> path;
-            std::vector<Position> used{head_pos};
-            Position at = head_pos;
-            Direction facing = current_facing;
-            int eaten = 0;
-            auto blocked_tile = [&](Position q) {
-                Tile const* t = ct.get_tile(q);
-                if (!t || t->get_dragon()) return true;
-                for (Position const& bp : my_body_segments) if (bp == q) return true;
-                return std::find(used.begin(), used.end(), q) != used.end();
-            };
-            while (static_cast<int>(path.size()) < budget) {
-                // Breadth-first to the nearest pearl within the steps left.
-                int const left = budget - static_cast<int>(path.size());
-                struct Node { Position p; int parent; Direction d; int depth; };
-                std::vector<Node> nodes{{at, -1, facing, 0}};
-                int hit = -1;
-                for (std::size_t k = 0; k < nodes.size() && hit < 0; ++k) {
-                    Node const cur = nodes[k];
-                    if (cur.depth >= left) continue;
-                    Tile const* t = ct.get_tile(cur.p);
-                    for (Direction d : Direction::get_direction_list()) {
-                        if (cur.depth == 0 && d == facing.get_opposite()) continue;
-                        if (!t || !t->get_edge(d).is_passable() || t->get_edge(d).is_portal() || g_macro.is_kelp(cur.p, d)) continue;
-                        Position const nx = cur.p.add_dir(d);
-                        if (blocked_tile(nx)) continue;
-                        bool dup = false;
-                        for (Node const& o : nodes) if (o.p == nx) { dup = true; break; }
-                        if (dup) continue;
-                        nodes.push_back({nx, static_cast<int>(k), d, cur.depth + 1});
-                        if (ct.get_tile(nx)->has_pearl()) { hit = static_cast<int>(nodes.size()) - 1; break; }
-                    }
-                }
-                if (hit < 0) break;
-                std::vector<int> chain;
-                for (int k = hit; nodes[k].parent >= 0; k = nodes[k].parent) chain.push_back(k);
-                for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
-                    path.push_back(nodes[*it].d);
-                    used.push_back(nodes[*it].p);
-                }
-                at = nodes[hit].p;
-                facing = nodes[hit].d;
-                ++eaten;
-            }
-            if (eaten >= P.hoover_min && path.size() >= 2) {
-                bool bad = false;
-                for (auto const& e : enemies)
-                    if (e.is_head && torus_dist(at.x, at.y, e.pos.x, e.pos.y, map_w, map_h) <= (am_queen || am_champion ? 2 : 1)) bad = true;
-                if (!bad) {
-                    SpaceEvaluation const sp = evaluate_space_safety(ct, at, facing, my_len + eaten, my_id, my_tail_pos, map_w, map_h);
-                    bad = sp.is_cul_de_sac || sp.corridor_has_teammate || cuts_off_ally(ct, at, used[used.size() - 2]) ||
-                          !(sp.has_portal || sp.can_reach_tail || sp.total_space >= my_len + eaten + 6);
-                }
-                if (!bad) {
-                    g_site = 2120;
-                    turn_moves(ct, path);
-                    g_just_exited_portal_id = -1;
-                    finish_turn(ct);
-                    continue;
-                }
-            }
-        }
-
-        // -------------------------------------------------------------------
         // 5c. Denial Sprint: a sprint of k steps costs k - 1 segments, but
         // every pearl on its path is eaten on the way, so a path holding
         // k - 1 pearls is free and one holding more pays. Taken when an
@@ -2889,8 +3435,8 @@ int main() {
         int const free_steps = (my_len + 3) / 4;
         // free_sprint_champion: the champion alone where free_sprint is off (Portals).
         bool const free_eat_on = P.free_sprint || (P.free_sprint_champion && am_champion);
-        bool const free_multi = (free_eat_on || P.free_speed) && free_steps >= 2;
-        if (my_len >= 3 && !feeding && (P.tempo_sprint || P.speed_sprint || free_multi || !enemies.empty())) {
+        bool const free_multi = free_eat_on && free_steps >= 2;
+        if (my_len >= 3 && !feeding && (free_multi || !enemies.empty())) {
             std::vector<Position> racers;  // enemy heads right next to us, not far ones
             for (auto const& e : enemies)
                 if (e.is_head && torus_dist(head_pos.x, head_pos.y, e.pos.x, e.pos.y, map_w, map_h) <= 3) racers.push_back(e.pos);
@@ -2915,17 +3461,14 @@ int main() {
                 // (it takes a pearl the enemy would get), a longer one must
                 // grow us (90 of 97 sprints in 4 games were this, most for
                 // nothing but a nearby head).
-                // Tempo: uncontested, a sprint the pearls on its path pay for
-                // outright (cheji bt: ~33 such sprints a game, we made none).
-                bool const tempo = P.tempo_sprint && pearls >= paid(k) + P.tempo_sprint_margin + (k >= 3 ? 1 : 0);
                 bool const free_eat = free_eat_on && paid(k) == 0 && pearls >= 1;
-                if (k >= 2 && ((contested && pearls >= paid(k) + (k >= 3 && paid(k) > 0 ? 1 : 0)) || tempo || free_eat)) {
+                if (k >= 2 && ((contested && pearls >= paid(k) + (k >= 3 && paid(k) > 0 ? 1 : 0)) || free_eat)) {
                     Position const land = at;
-                    bool bad = false;
+                    bool bad = reach_rule && enemy_reaches(land, 1);  // a sprint is optional: one tile more
                     for (auto const& e : enemies)
                         if (e.is_head && torus_dist(land.x, land.y, e.pos.x, e.pos.y, map_w, map_h) <= 1) bad = true;
                     // The queen lands 3 clear of every enemy head.
-                    if (am_queen)
+                    if (queen_dragon)
                         for (auto const& e : enemies)
                             if (e.is_head && torus_dist(land.x, land.y, e.pos.x, e.pos.y, map_w, map_h) <= 2) bad = true;
                     int const val = 10 * (pearls - paid(k)) + pearls * 3 - k;
@@ -2952,12 +3495,6 @@ int main() {
                     int pe = pearls;
                     if (nt->has_pearl()) {
                         pe++;
-                        // A fresh death drop is contested by any enemy head
-                        // near it (cheji bt sprinted onto 15 trade drops a
-                        // game and took 14 within a round; we took 5).
-                        if (P.drop_race_sprint && g_drop_round[to_idx(nx.x, nx.y, map_w)] >= round - P.drop_max_age)
-                            for (auto const& e : enemies)
-                                if (e.is_head && torus_dist(nx.x, nx.y, e.pos.x, e.pos.y, map_w, map_h) <= k + 3) c = true;
                         // Contested: an enemy head would walk onto it before
                         // our walk would (we arrive on step k + 1).
                         for (Position const& r : racers)
@@ -2970,128 +3507,11 @@ int main() {
                     tiles.pop_back();
                 }
             };
-            bool const drop_race = P.drop_race_sprint && !visible_drops.empty() && !enemies.empty();
-            if ((!racers.empty() || P.tempo_sprint || drop_race || (free_eat_on && free_steps >= 2)) && max_steps >= 2)
+            if ((!racers.empty() || free_multi) && max_steps >= 2)
                 search(search, head_pos, current_facing, 0, false);
-            // Speed sprint: two steps down the plan (Profile::speed_sprint).
-            if (best_path.empty() && (P.speed_sprint || (P.free_speed && free_steps >= 2)) && my_len >= 3) {
-                int const g0 = g_strat.goal_dist_at(head_pos);
-                if (g0 >= P.speed_sprint_min && g0 < 1000) {
-                    Tile const* t0 = ct.get_tile(head_pos);
-                    for (Direction d1 : Direction::get_direction_list()) {
-                        if (!best_path.empty()) break;
-                        if (d1 == current_facing.get_opposite() || !t0 || !t0->get_edge(d1).is_passable() || t0->get_edge(d1).is_portal()) continue;
-                        Position const p1 = head_pos.add_dir(d1);
-                        Tile const* t1 = ct.get_tile(p1);
-                        if (!t1 || t1->get_dragon() || on_body(p1) || g_strat.goal_dist_at(p1) != g0 - 1) continue;
-                        for (Direction d2 : Direction::get_direction_list()) {
-                            if (d2 == d1.get_opposite() || !t1->get_edge(d2).is_passable() || t1->get_edge(d2).is_portal()) continue;
-                            Position const p2 = p1.add_dir(d2);
-                            Tile const* t2 = ct.get_tile(p2);
-                            if (!t2 || t2->get_dragon() || on_body(p2) || p2 == head_pos || g_strat.goal_dist_at(p2) != g0 - 2) continue;
-                            bool bad = false;
-                            for (auto const& e : enemies)
-                                if (e.is_head && torus_dist(p2.x, p2.y, e.pos.x, e.pos.y, map_w, map_h) <= 1) bad = true;
-                            if (bad) continue;
-                            SpaceEvaluation const sp = evaluate_space_safety(ct, p2, d2, my_len, my_id, my_tail_pos, map_w, map_h);
-                            if (sp.is_cul_de_sac || sp.corridor_has_teammate || !(sp.has_portal || sp.can_reach_tail || sp.total_space >= my_len + 6)) continue;
-                            best_path = {d1, d2};
-                            break;
-                        }
-                    }
-                }
-            }
             if (!best_path.empty()) {
                 g_site = 2108;
                 turn_moves(ct, best_path);
-                finish_turn(ct);
-                continue;
-            }
-        }
-
-        // -------------------------------------------------------------------
-        // 5i. Run: with no pearl to eat this turn, a dragon with free steps
-        // to spare takes several of them towards the nearest pearl it knows
-        // of beyond its reach (else a spawner about to pop, else ground not
-        // seen for a while), over the remembered map. A 30-long champion
-        // walked one tile a turn with seven free; the top teams' long
-        // dragons sweep the board for the pearls lying on it late.
-        // -------------------------------------------------------------------
-        if (P.run_steps >= 2 && my_len >= P.run_min_len && !am_queen && !feeding && !am_king && (my_len + 3) / 4 >= 2) {
-            static std::vector<int16_t> field;
-            static std::vector<int> queue;
-            int const n_tiles = map_w * map_h;
-            field.assign(static_cast<std::size_t>(n_tiles), int16_t(999));
-            queue.clear();
-            auto seed = [&](int ti) { if (field[ti] != 0) { field[ti] = 0; queue.push_back(ti); } };
-            for (Position const& pp : visible_pearls) seed(to_idx(pp.x, pp.y, map_w));
-            if (queue.empty())
-                for (int ti = 0; ti < n_tiles; ++ti)
-                    if (g_macro.is_spawner[ti] && g_macro.pearl_countdown[ti] >= 0 && g_macro.pearl_countdown[ti] <= 3) seed(ti);
-            if (queue.empty())
-                for (int ti = 0; ti < n_tiles; ++ti)
-                    if (!g_never_spawns[ti] && (g_macro.last_seen_round[ti] < 0 || round - g_macro.last_seen_round[ti] >= P.run_stale)) seed(ti);
-            ChamberWorld const world{ct};
-            for (std::size_t k = 0; k < queue.size(); ++k) {
-                int const u = queue[k];
-                if (field[u] >= P.run_reach) continue;
-                Position const up(idx_x(u, map_w), idx_y(u, map_w));
-                for (Direction d : Direction::get_direction_list()) {
-                    Position nx;
-                    if (chamber::step(world, up, d, nx) != 1) continue;
-                    int const v = to_idx(nx.x, nx.y, map_w);
-                    if (field[v] != 999) continue;
-                    field[v] = static_cast<int16_t>(field[u] + 1);
-                    queue.push_back(v);
-                }
-            }
-            int const budget = std::min((my_len + 3) / 4, P.run_steps);
-            std::vector<Direction> path;
-            std::vector<Position> used{head_pos};
-            Position at = head_pos;
-            Direction facing = current_facing;
-            while (static_cast<int>(path.size()) < budget && field[to_idx(at.x, at.y, map_w)] > 0) {
-                Tile const* t = ct.get_tile(at);
-                int best_f = field[to_idx(at.x, at.y, map_w)];
-                Direction best_d = facing;
-                Position best_p(-1, -1);
-                for (Direction d : Direction::get_direction_list()) {
-                    if (d == facing.get_opposite()) continue;
-                    if (!t || !t->get_edge(d).is_passable() || t->get_edge(d).is_portal() || g_macro.is_kelp(at, d)) continue;
-                    Position const nx = at.add_dir(d);
-                    Tile const* nt = ct.get_tile(nx);
-                    if (!nt || nt->get_dragon() || std::find(used.begin(), used.end(), nx) != used.end()) continue;
-                    bool body = false;
-                    for (Position const& bp : my_body_segments) body |= (bp == nx);
-                    if (body) continue;
-                    int const f = field[to_idx(nx.x, nx.y, map_w)];
-                    if (f < best_f) { best_f = f; best_d = d; best_p = nx; }
-                }
-                if (best_p.x == -1) break;
-                path.push_back(best_d);
-                used.push_back(best_p);
-                at = best_p;
-                facing = best_d;
-            }
-            // The longest prefix of at least two steps that ends somewhere safe.
-            while (path.size() >= 2) {
-                Position const land = used[path.size()];
-                Direction const dland = path.back();
-                bool bad = false;
-                for (auto const& e : enemies)
-                    if (e.is_head && torus_dist(land.x, land.y, e.pos.x, e.pos.y, map_w, map_h) <= 2) bad = true;
-                if (!bad) {
-                    SpaceEvaluation const sp = evaluate_space_safety(ct, land, dland, my_len, my_id, my_tail_pos, map_w, map_h);
-                    bad = sp.is_cul_de_sac || sp.corridor_has_teammate || cuts_off_ally(ct, land, used[path.size() - 1]) ||
-                          !(sp.can_reach_tail || sp.total_space >= my_len + 6);
-                }
-                if (!bad) break;
-                path.pop_back();
-            }
-            if (path.size() >= 2) {
-                g_site = 2125;
-                turn_moves(ct, path);
-                g_just_exited_portal_id = -1;
                 finish_turn(ct);
                 continue;
             }
@@ -3106,7 +3526,7 @@ int main() {
         ChamberWorld const chamber_world{ct};
         // Rooms (room.hpp): inside a one-door looped pocket, take only moves
         // (or a split) that keep a proven way back out.
-        bool const nest_queen = am_queen && P.queen_nest && !s_prisoner_queen;
+        bool const nest_queen = am_queen && P.queen_nest && !P.queen_forage && !s_prisoner_queen;
         if (!feeding && P.rooms && !nest_queen) {
             room::Decision const rd = room::plan(ct, chamber_world, room_body.data(), room_traced, my_len);
             if (rd.kind == room::Decision::SPLIT) {
@@ -3123,7 +3543,11 @@ int main() {
                 continue;
             }
         }
-        if (!feeding && !nest_queen) {
+        // No tunnel plan for a queen, in the nest or out of it: the harpoon
+        // leaves the head behind, and the head is the queen (Slithery: our
+        // 26-long starter queen harpooned a dead end at round 79 in two
+        // ladder games and died there 2 long).
+        if (!feeding && !queen_dragon) {
             chamber::Decision const cd = chamber::plan(ct, chamber_world, P.chamber_airlock, P.tunnel_min_pearls,
                                                        room_body.data(), room_traced);
             if (cd.kind == chamber::Decision::SPLIT) {
@@ -3141,15 +3565,56 @@ int main() {
             }
         }
 
+        // Guards: the queen_guards short dragons nearest our queen (as far as
+        // each can see the others) keep queen_guard_dist from her, and go to
+        // meet the enemy head nearest her; 5t trades into it once in reach.
+        bool am_guard = false;
+        Position guard_goal(-1, -1);
+        Position phalanx_spot(-1, -1);  // two tiles ahead of the queen's head (queen_guard_phalanx)
+        if (P.queen_guard_phalanx)
+            for (auto const& a : allies)
+                if (a.is_head && a.id <= 1) {
+                    Position f = a.pos.add_dir(a.dir).add_dir(a.dir);
+                    phalanx_spot = Position(((f.x % map_w) + map_w) % map_w, ((f.y % map_h) + map_h) % map_h);
+                }
+        bool const sos_mode = sos_heard && P.queen_sos_guards > 0;
+        if (P.queen_guards > 0 && P.queen_rules && !queen_dragon && !am_king && !am_champion && !feeding && my_units >= P.queen_guard_min_units &&
+            queen_at.x != -1 && my_len <= (sos_mode ? P.queen_sos_max_len : P.queen_guard_max_len)) {
+            int const dq = torus_dist(head_pos.x, head_pos.y, queen_at.x, queen_at.y, map_w, map_h);
+            if (dq <= (sos_mode ? P.queen_sos_range : P.queen_guard_range)) {
+                int nearer = 0;
+                for (auto const& a : allies) {
+                    if (!a.is_head || a.id <= 1) continue;
+                    int const da = torus_dist(a.pos.x, a.pos.y, queen_at.x, queen_at.y, map_w, map_h);
+                    if (da < dq || (da == dq && a.id < my_id)) ++nearer;
+                }
+                am_guard = nearer < (sos_mode ? P.queen_sos_guards : P.queen_guards);
+            }
+            if (am_guard) {
+                int best = (sos_mode ? P.queen_sos_range : P.queen_guard_range) + 1;
+                for (auto const& e : enemies) {
+                    if (!e.is_head) continue;
+                    int const d = torus_dist(e.pos.x, e.pos.y, queen_at.x, queen_at.y, map_w, map_h);
+                    if (d < best) best = d, guard_goal = e.pos;
+                }
+                for (EnemyIntel const& r : g_intel) {
+                    if (r.pos.x < 0 || round - r.round > 3 || ct.get_tile(r.pos)) continue;
+                    int const d = torus_dist(r.pos.x, r.pos.y, queen_at.x, queen_at.y, map_w, map_h);
+                    if (d < best) best = d, guard_goal = r.pos;
+                }
+            }
+        }
+        if (am_guard)
+            std::snprintf(g_role_tag, sizeof g_role_tag, "role:guard L%d cl%d ch%d", my_len, champ_heard ? g_champ.len : 0,
+                          champ_heard ? round - g_champ.round : -1);
+
         // -------------------------------------------------------------------
         // 6. Adaptive Direction Scoring & Micro-Navigation
         // -------------------------------------------------------------------
         // Hunting walks the real way to its target (pursuit.hpp): through
         // portals and round kelp, over the whole map as remembered.
         bool const assassin_walk = g_long_enemy.pos.x != -1 && round - g_long_enemy.round <= hunt_age &&
-            ((assassin && g_long_enemy.len >= my_len + P.trade_up_gain) ||
-             (P.queen_hunt_units > 0 && g_long_enemy.len >= 60 && my_units >= P.queen_hunt_units && my_len <= P.assassin_max_len &&
-              !am_queen && !am_king && !am_champion && !feeding && may_trade_q));
+            assassin && g_long_enemy.len >= my_len + P.trade_up_gain;
         Position const hunt_goal = crown_target.x != -1 ? crown_target : (assassin_walk ? g_long_enemy.pos : Position(-1, -1));
         if (P.hunt_paths && hunt_goal.x != -1 && (!(hunt_goal == g_hunt_field_target) || round - g_hunt_field_round >= 8)) {
             pursuit::hunt_field(ChamberWorld{ct}, map_w, map_h, hunt_goal, 80, g_hunt_field);
@@ -3196,10 +3661,6 @@ int main() {
                     }
             }
         }
-        if (wingman && P.wingman_calls)
-            for (auto const& c : g_trade_calls)
-                if (torus_dist(head_pos.x, head_pos.y, c.pos.x, c.pos.y, map_w, map_h) <= P.wingman_call_reach)
-                    engaged.push_back({Position(-1, -1), c.pos});
         auto is_engaged = [&](Position const& p) {
             for (auto const& g : engaged) if (g.first == p) return true;
             return false;
@@ -3234,21 +3695,7 @@ int main() {
         // the opp maps 93%; general version was neutral elsewhere, c50).
         // Scouting pauses while an enemy head is in view (don't walk the
         // frontier into a trade).
-        // Crowd quota: with crowd_quota older heads of ours within
-        // crowd_radius, this dragon is one too many here. It leaves for
-        // ground it has not seen lately (Schooltime v Sponge: 150 of our
-        // 271 deaths in rounds 150-300 were 2-long dragons with no legal
-        // move, nearly all in the one rich room, 56 units eating 4 pearls
-        // a round while the team's total length fell from 228 to 134).
-        bool crowded_out = false;
-        if (P.crowd_quota > 0 && !am_queen && !am_king && !am_champion && !feeding) {
-            int older = 0;
-            for (auto const& a : allies)
-                if (a.is_head && a.id < my_id && torus_dist(head_pos.x, head_pos.y, a.pos.x, a.pos.y, map_w, map_h) <= P.crowd_radius) ++older;
-            crowded_out = older >= P.crowd_quota;
-        }
-        bool const frontier_scout = P.frontier_scout || g_strat.on_map("trophy") || crowded_out ||
-                                    (P.restless_after > 0 && hungry_rounds >= P.restless_after);
+        bool const frontier_scout = g_strat.on_map("trophy");
         bool enemy_head_seen = false;
         for (auto const& e : enemies) enemy_head_seen |= e.is_head;
         // Dead zone: nothing that may hold pearls within value_zone steps
@@ -3261,13 +3708,6 @@ int main() {
         // Contested ground: with an enemy head within 4 every pearl here is
         // one it may take, so pearls pull harder (it loses what we eat).
         double pearl_mult = 1.0;
-        // Enemy heads one of our other heads is within 2 of (a trade coming).
-        std::vector<Position> standoffs;
-        for (auto const& e : enemies) {
-            if (!e.is_head) continue;
-            for (auto const& a : allies)
-                if (a.is_head && torus_dist(a.pos.x, a.pos.y, e.pos.x, e.pos.y, map_w, map_h) <= 2) { standoffs.push_back(e.pos); break; }
-        }
         for (auto const& e : enemies)
             if (e.is_head && torus_dist(head_pos.x, head_pos.y, e.pos.x, e.pos.y, map_w, map_h) <= 4) pearl_mult = P.contested_pearl_boost;
 
@@ -3304,6 +3744,12 @@ int main() {
                 continue;
             }
 
+            if (reach_rule && !feeding && !(cur_head_tile && cur_head_tile->get_edge(dir).is_portal()) &&
+                enemy_reaches(head_pos.add_dir(dir))) {
+                moves[i].is_hard_invalid = true, moves[i].why = __LINE__;
+                continue;
+            }
+
             // Portal Right-of-Way
             if (cur_head_tile && cur_head_tile->get_edge(dir).is_portal()) {
                 int pid = cur_head_tile->get_edge(dir).get_portal_id();
@@ -3328,6 +3774,12 @@ int main() {
                     moves[i].is_hard_invalid = true, moves[i].why = __LINE__;
                     continue;
                 }
+                // Through only on a clear echo from the beam we cast here
+                // last turn (the fallback still takes it with nothing else).
+                if (P.portal_probe && !(g_probe_state == 1 && g_probe.dir == dir)) {
+                    moves[i].is_hard_invalid = true, moves[i].why = __LINE__;
+                    continue;
+                }
                 moves[i].enters_portal = true;
                 moves[i].bad_portal = portal_warned(ct, head_pos, dir, my_len, map_w, map_h);
             }
@@ -3335,6 +3787,13 @@ int main() {
             // Where the head really ends up (a portal's exit on a known map).
             Position nxt = head_pos.add_dir(dir);
             bool const portal_landing_known = moves[i].enters_portal && graph_step(ct, head_pos, dir, nxt);
+            // The queen never crosses into a pocket too small for her (the
+            // nest refuses it; this code took it when the nest found no step:
+            // Portals queens landed in 1-tile cells and 2x2 rooms and died).
+            if (queen_dragon && portal_landing_known && queen_pocket_trap(nxt)) {
+                moves[i].is_hard_invalid = true, moves[i].why = __LINE__;
+                continue;
+            }
 
             if (!moves[i].enters_portal) {
                 bool hits_self = false;
@@ -3381,7 +3840,8 @@ int main() {
                 // stand: it forks and runs on beyond our sight, but it only
                 // ends (2-3 long dragons walked into Schooltime's and died at
                 // the far end, ~100 a game).
-                if (P.map_dead_ends && !g_dead_depth.empty() && !safety.is_cul_de_sac) {
+                // (Always for a queen: it cannot split its way back out of a dead end.)
+                if ((P.map_dead_ends || queen_dragon) && !g_dead_depth.empty() && !safety.is_cul_de_sac) {
                     int const dn = g_dead_depth[to_idx(nxt.x, nxt.y, map_w)];
                     if (dn > 0 && dn > g_dead_depth[head_idx]) {
                         safety.is_cul_de_sac = true;
@@ -3411,7 +3871,48 @@ int main() {
                 // Leaving lets others take a turn and the child split out.
                 bool const fresh_child = g_born_child &&
                     static_cast<int>(g_body_trail.size()) < std::max(my_len, 4) + P.tunnel_cooldown;
-                if (fresh_child && non_portal_exits_now > 1 && (safety.is_cul_de_sac || blind_tube(ct, nxt, dir))) {
+                // Proven trench: a dead end this dragon has watched spawn
+                // trench_good_events pearls, or (what a new-born child can see at
+                // once) with trench_good_spawners tiles counting down or stocked,
+                // keeps paying: go in every time, fresh child or not. On Autarky
+                // half the map's pearls spawn in four such trenches; the top teams
+                // entered 90 times a game to our 29.
+                bool proven_trench = false;
+                if (safety.is_cul_de_sac && (P.trench_good_events > 0 || P.trench_good_spawners > 0)) {
+                    int events = 0, spawners = 0, seen_n = 0;
+                    Position stack[16];
+                    Position seen_t[16];
+                    int sp = 0;
+                    stack[sp++] = nxt;
+                    seen_t[seen_n++] = nxt;
+                    while (sp > 0) {
+                        Position const at = stack[--sp];
+                        Tile const* tt = ct.get_tile(at);
+                        if (!tt) continue;
+                        int const ai = to_idx(at.x, at.y, map_w);
+                        events += g_spawn_events[ai];
+                        if (tt->has_pearl() || tt->get_pearl_time() >= 0) ++spawners;
+                        for (Direction d2 : Direction::get_direction_list()) {
+                            if (!tt->get_edge(d2).is_passable() || tt->get_edge(d2).is_portal() || g_macro.is_kelp(at, d2)) continue;
+                            Position q = at.add_dir(d2);
+                            q = Position(((q.x % map_w) + map_w) % map_w, ((q.y % map_h) + map_h) % map_h);
+                            if (q == head_pos) continue;
+                            bool dup = false;
+                            for (int k = 0; k < seen_n && !dup; ++k) dup = seen_t[k] == q;
+                            if (dup || seen_n >= 16) continue;
+                            seen_t[seen_n++] = q;
+                            stack[sp++] = q;
+                        }
+                    }
+                    proven_trench = seen_n < 16 && ((P.trench_good_events > 0 && events >= P.trench_good_events) ||
+                                                    (P.trench_good_spawners > 0 && spawners >= P.trench_good_spawners));
+                    if (proven_trench) {
+                        bool known = false;
+                        for (TrenchMemo const& tm : g_trenches) known |= tm.first == nxt;
+                        if (!known && g_trenches.size() < 8) g_trenches.push_back({nxt, round});
+                    }
+                }
+                if (fresh_child && !proven_trench && non_portal_exits_now > 1 && (safety.is_cul_de_sac || blind_tube(ct, nxt, dir))) {
                     moves[i].is_hard_invalid = true, moves[i].why = __LINE__;
                     continue;
                 }
@@ -3430,8 +3931,8 @@ int main() {
                 }
                 // Harpoon: a long dragon may walk into a one-wide dead end
                 // rich enough to pay for leaving a 2-long head behind (5d).
-                if (am_king) pit_harvest = false;
-                if (safety.is_cul_de_sac && !pit_harvest && !am_king &&
+                if (am_king || queen_dragon) pit_harvest = false;
+                if (safety.is_cul_de_sac && !pit_harvest && !am_king && !queen_dragon &&
                     chamber::harpoon_entry_ok(ct, chamber_world, head_pos, nxt, P.harpoon_min_pearls)) {
                     pit_harvest = true;
                 }
@@ -3454,7 +3955,7 @@ int main() {
                     bool const inside = non_portal_exits_now <= 1;  // the tube goes on: finish it
                     // A short dragon has less to lose: it goes in for tunnel_min_pearls_short.
                     int const need_tp = my_len <= 3 ? std::min(P.tunnel_min_pearls, P.tunnel_min_pearls_short) : P.tunnel_min_pearls;
-                    bool enter = !am_king && my_len + tp >= 4 && (inside || tp >= need_tp) &&
+                    bool enter = !am_king && (!queen_dragon || inside) && my_len + tp >= 4 && (inside || tp >= need_tp) &&
                                  ct.get_unit_count() < game.get_unit_limit() - 1;
                     if (enter && !inside && scan_pit(ct, nxt, dir, my_id).occupied) enter = false;
                     if (!enter) {
@@ -3495,9 +3996,16 @@ int main() {
 
                 // Short dragons never walk into a loop-free pocket they cannot
                 // eat their way to a split in (dead at the first leaf).
-                if (my_len <= 3 && !safety.is_cul_de_sac && !safety.has_portal && !safety.can_reach_tail) {
+                // tree_pocket_len: the same for longer dragons, and a cave is
+                // either worth it or left alone: it must hold tree_pocket_pearls
+                // (the head left behind costs two segments), else no entry at
+                // all. (Edge maps: ~270 deaths a game came after "every move
+                // refused", mostly 3-4 long dragons deep in kelp dead ends.)
+                if (my_len <= std::max(3, P.tree_pocket_len) && !safety.is_cul_de_sac && !safety.has_portal && !safety.can_reach_tail &&
+                    !am_king && !room_ok) {
                     TreePocket const pocket = scan_tree_pocket(ct, head_pos, nxt, map_w, map_h);
-                    if (pocket.is_tree && (my_len + pocket.pearls < 4 || ct.get_unit_count() >= game.get_unit_limit() - 1)) {
+                    bool const worth = P.tree_pocket_pearls <= 0 || pocket.pearls >= (my_len <= 3 ? std::min(P.tree_pocket_pearls, 2) : P.tree_pocket_pearls);
+                    if (pocket.is_tree && (my_len + pocket.pearls < 4 || !worth || ct.get_unit_count() >= game.get_unit_limit() - 1)) {
                         moves[i].is_hard_invalid = true, moves[i].why = __LINE__;
                         continue;
                     }
@@ -3577,7 +4085,7 @@ int main() {
                 }
 
                 moves[i].dist_to_spawner = find_spawner_starvation_dist(ct, nxt, map_w, map_h);
-                if (frontier_scout && (my_voronoi_pearls.empty() || crowded_out) && !feeding && !enemy_head_seen) {
+                if (frontier_scout && my_voronoi_pearls.empty() && !feeding && !enemy_head_seen) {
                     moves[i].dist_to_frontier = find_frontier_dist(ct, nxt, round, map_w, map_h);
                 }
                 if (in_dead_zone || disperse_x != 0 || disperse_y != 0) {
@@ -3612,7 +4120,11 @@ int main() {
             score += moves[i].flood_space * dynamic_space_w;
 
             if (moves[i].open_exits <= 1 && !moves[i].enters_portal && !moves[i].pit_harvest) {
-                score += (my_len >= 5) ? -12000.0 : g_params.weight_open_exit_1;
+                // Short dragons paid 143 for a tile with one way on (5+ pay
+                // 12000): on the edge maps most "every move refused" turns
+                // were a 2-4 long dragon already in such a corridor with the
+                // way on shut by kelp or a body.
+                score += (my_len >= 5) ? -12000.0 : (P.short_one_exit_penalty > 0 ? -P.short_one_exit_penalty : g_params.weight_open_exit_1);
             }
 
             // 2. High-Priority Voronoi Pearl Appetite
@@ -3622,7 +4134,7 @@ int main() {
             // rest went through feeders that died in turn).
             bool leave_drops = false;
             if (P.feed_leave_radius > 0 && feeding) {
-                Position const cp = champ_head.x != -1 ? champ_head : g_champ.pos;
+                Position const cp = champ_head.x != -1 ? champ_head : feed_goal;
                 leave_drops = cp.x != -1 && torus_dist(nxt.x, nxt.y, cp.x, cp.y, map_w, map_h) <= P.feed_leave_radius;
             }
             if (leave_drops) {
@@ -3632,8 +4144,7 @@ int main() {
             } else if (moves[i].on_spawning_pearl) {
                 score += 15000.0 * pearl_mult;
             } else if (moves[i].dist_to_pearl < INF_DIST) {
-                score += (25.0 - std::min(moves[i].dist_to_pearl, 25)) * 420.0 * P.pearl_pull * P.voronoi_weight * pearl_mult *
-                         (crowded_out ? P.crowd_pearl_mult : 1.0);
+                score += (25.0 - std::min(moves[i].dist_to_pearl, 25)) * 420.0 * P.pearl_pull * P.voronoi_weight * pearl_mult;
             }
 
             if (moves[i].smothers) score -= P.smother_penalty;
@@ -3643,12 +4154,6 @@ int main() {
                 score += (P.drop_reach + 1.0 - moves[i].dist_to_drop) * P.drop_pull;
                 if (moves[i].dist_to_drop == 0) score += P.drop_bonus;
             }
-            // 2c. Trade support: stand 2-3 off an enemy head one of ours faces.
-            if (P.support_pull > 0 && my_len < P.support_max_len && !am_king && !am_champion && !feeding) {
-                int best = INF_DIST;
-                for (Position const& sp : standoffs) best = std::min(best, torus_dist(nxt.x, nxt.y, sp.x, sp.y, map_w, map_h));
-                if (best >= 2 && best <= P.support_reach) score += (P.support_reach + 1.0 - best) * P.support_pull;
-            }
 
             // 2d. Wingman: 2 tiles off the enemy head an ally has squared up to.
             if (!engaged.empty()) {
@@ -3657,8 +4162,7 @@ int main() {
                     int const de = torus_dist(nxt.x, nxt.y, g.second.x, g.second.y, map_w, map_h);
                     if (de >= 2) best = std::min(best, de);
                 }
-                int const reach = P.wingman_calls ? P.wingman_call_reach : P.wingman_reach;
-                if (best <= reach) score += (reach + 2.0 - best) * P.wingman_pull;
+                if (best <= P.wingman_reach) score += (P.wingman_reach + 2.0 - best) * P.wingman_pull;
             }
 
             // 3a. Macro Commander utility (macro_commander.hpp)
@@ -3715,33 +4219,13 @@ int main() {
             // Server losses: 98 of our longest dragons (8+, r300+) died
             // head-to-head; 59 of the enemy heads sprinted in (2-4 steps), so
             // a head's reach is its visible length, up to crown_guard_reach.
-            bool const guard_crown = P.crown_guard_min_len > 0 && (am_champion || am_king) && my_len >= P.crown_guard_min_len;
-            if (g_strat.on_map("autarky") && my_len >= 8 && !guard_crown) {
+            if (g_strat.on_map("autarky") && my_len >= 8) {
                 for (const auto& e : enemies) {
                     if (!e.is_head) continue;
                     int const d = torus_dist(nxt.x, nxt.y, e.pos.x, e.pos.y, map_w, map_h);
                     if (d <= 1) score -= 80000.0;
                     else if (d == 2) score -= 30000.0;
                 }
-            }
-            // The queen keeps to open water: free tiles within two steps
-            // (a corridor has 4, open sea 12), and off our own bodies.
-            if (am_queen && P.queen_open_weight > 0) {
-                int open = 0;
-                Tile const* t0 = ct.get_tile(nxt);
-                for (Direction d1 : Direction::get_direction_list()) {
-                    if (!t0 || !t0->get_edge(d1).is_passable() || t0->get_edge(d1).is_portal()) continue;
-                    Position const p1 = nxt.add_dir(d1);
-                    Tile const* t1 = ct.get_tile(p1);
-                    if (!t1 || (t1->get_dragon() && t1->get_dragon()->get_id() != my_id)) continue;
-                    ++open;
-                    for (Direction d2 : Direction::get_direction_list()) {
-                        if (d2 == d1.get_opposite() || !t1->get_edge(d2).is_passable() || t1->get_edge(d2).is_portal()) continue;
-                        Tile const* t2 = ct.get_tile(p1.add_dir(d2));
-                        if (t2 && !(t2->get_dragon() && t2->get_dragon()->get_id() != my_id)) ++open;
-                    }
-                }
-                score += P.queen_open_weight * open;
             }
             // The queen keeps far from the enemy's spawns.
             if (am_queen && P.queen_home_pull > 0) {
@@ -3753,11 +4237,11 @@ int main() {
             // had let an enemy within 2-3). A long dragon keeps its distance
             // from 4 tiles out, whatever its role (10 of 28 were workers).
             bool const surviving = P.survive_flee && P.survive_units > 0 && my_units <= P.survive_units && round >= P.survive_from_round;
-            if (P.flee_min_len > 0 && (my_len >= P.flee_min_len || surviving || am_queen) && !feeding) {
+            if (P.flee_min_len > 0 && (my_len >= P.flee_min_len || surviving || queen_dragon) && !feeding) {
                 for (const auto& e : enemies) {
                     if (!e.is_head || e.pos == crown_target) continue;
                     int const d = torus_dist(nxt.x, nxt.y, e.pos.x, e.pos.y, map_w, map_h);
-                    if (d < 5) score -= P.flee_weight * (am_queen ? P.queen_flee_mult : 1.0) * (5 - d) * (5 - d);
+                    if (d < 5) score -= P.flee_weight * (queen_dragon ? P.queen_flee_mult : 1.0) * (5 - d) * (5 - d);
                 }
             }
             // Refuse losing trades: a short dragon keeps out of reach of an
@@ -3771,14 +4255,32 @@ int main() {
                     if (d <= P.refuse_trade_reach) score -= P.refuse_trade_weight * (P.refuse_trade_reach + 1 - d) * (P.refuse_trade_reach + 1 - d);
                 }
             }
-            if (guard_crown) {
-                for (const auto& e : enemies) {
-                    if (!e.is_head) continue;
-                    int const reach = std::clamp(e.length, 2, P.crown_guard_reach);
-                    int const d = torus_dist(nxt.x, nxt.y, e.pos.x, e.pos.y, map_w, map_h);
-                    if (d <= 1) score -= 80000.0;
-                    else if (d <= reach) score -= P.crown_guard_penalty;
-                }
+
+            // Corridor right of way: into a one-wide corridor of the known map
+            // only if no older head of ours is within two tiles of the step
+            // (two of ours meeting in one shut each other in: 4 of 40 queen
+            // deaths v the top three, and many workers').
+            // Excursion to the rich ground the real way round (rich_field).
+            if (P.rich_pull > 0 && !g_rich.empty() && round <= P.rich_until && !feeding && !queen_dragon && !am_king &&
+                g_rich[static_cast<std::size_t>(head_idx)] > 0) {
+                int const dn = g_rich[static_cast<std::size_t>(to_idx(nxt.x, nxt.y, map_w))];
+                if (dn < 30000) score -= P.rich_pull * dn;
+            }
+            if (am_guard) {
+                int const dq = torus_dist(nxt.x, nxt.y, queen_at.x, queen_at.y, map_w, map_h);
+                if (guard_goal.x != -1) score -= P.queen_guard_weight * torus_dist(nxt.x, nxt.y, guard_goal.x, guard_goal.y, map_w, map_h);
+                else if (phalanx_spot.x != -1) score -= P.queen_guard_weight * torus_dist(nxt.x, nxt.y, phalanx_spot.x, phalanx_spot.y, map_w, map_h);
+                else if (P.queen_guard_hover) score -= P.queen_guard_weight * std::abs(dq - P.queen_guard_dist);
+                // Never crowd her (boxed queens die); the phalanx stands 2 off, ahead.
+                if (dq <= (phalanx_spot.x != -1 && guard_goal.x == -1 ? 1 : 2) && (guard_goal.x != -1 || P.queen_guard_hover || phalanx_spot.x != -1))
+                    score -= 4.0 * P.queen_guard_weight;
+            }
+            if (P.corridor_yield_penalty > 0 && !moves[i].enters_portal && !g_exits.empty() && g_exits[to_idx(nxt.x, nxt.y, map_w)] <= 2) {
+                for (auto const& a : allies)
+                    if (a.is_head && (a.id < my_id || a.id <= 1) && torus_dist(nxt.x, nxt.y, a.pos.x, a.pos.y, map_w, map_h) <= 2) {
+                        score -= P.corridor_yield_penalty;
+                        break;
+                    }
             }
 
             // 4. Fearless Adaptive Portal Exploration
@@ -3829,7 +4331,7 @@ int main() {
                 score += (31.0 - std::min(moves[i].dist_to_value, 31)) * P.value_pull;
             }
             if (moves[i].dist_to_frontier < INF_DIST) {
-                score += (FRONTIER_DEPTH + 1.0 - moves[i].dist_to_frontier) * 400.0 * (crowded_out ? P.crowd_frontier_mult : 1.0);
+                score += (FRONTIER_DEPTH + 1.0 - moves[i].dist_to_frontier) * 400.0;
             }
             if (moves[i].dist_to_fountain < INF_DIST) {
                 score += (FOUNTAIN_DEPTH + 1.0 - moves[i].dist_to_fountain) * P.fountain_pull;
@@ -3844,20 +4346,12 @@ int main() {
             if (feeding) {
                 // Strong enough to beat the pearl pull and the crowding
                 // penalties near the King (at 1500 feeders stalled 3-5 off).
-                Position const goal = champ_head.x != -1 ? champ_head : g_champ.pos;
+                Position const goal = champ_head.x != -1 ? champ_head : feed_goal;
                 int const d_goal = torus_dist(nxt.x, nxt.y, goal.x, goal.y, map_w, map_h);
                 score += (40.0 - std::min(d_goal, 40)) * P.feed_pull;
             } else if (merge_head.x != -1) {
                 int const d_goal = torus_dist(nxt.x, nxt.y, merge_head.x, merge_head.y, map_w, map_h);
                 score += (40.0 - std::min(d_goal, 40)) * 1500.0;
-            }
-            // 6b'. Rally: from the election the others walk to the rally point
-            // (there they hear the champion, or one of them becomes it), and
-            // the champion stays within reach of it.
-            if (rally_d >= 0 && round >= P.champ_elect_round && !am_queen && !feeding && merge_head.x == -1 &&
-                rally_d > (am_champion ? P.rally_radius : P.rally_radius / 2)) {
-                int const nd = g_rally_field[to_idx(nxt.x, nxt.y, map_w)];
-                score += (rally_d - std::min<int>(nd, rally_d + 2)) * P.rally_pull;
             }
 
             // 6c. Early fan-out: the opp's heads are 6.1 apart at r50 vs our
@@ -3869,12 +4363,12 @@ int main() {
             // rest to its top and bottom walls, turn after turn).
             // Nor down a step that takes us further from any ground that may
             // hold pearls: away from allies, yes; into nothing, no.
-            if ((disperse_x != 0 || disperse_y != 0) && ((!in_dead_zone && moves[i].dist_to_value <= head_value_d) || crowded_out)) {
+            if ((disperse_x != 0 || disperse_y != 0) && !in_dead_zone && moves[i].dist_to_value <= head_value_d) {
                 int sx = nxt.x - head_pos.x, sy = nxt.y - head_pos.y;
                 if (sx > 1) sx = -1; else if (sx < -1) sx = 1;
                 if (sy > 1) sy = -1; else if (sy < -1) sy = 1;
                 double const norm = std::sqrt(double(disperse_x * disperse_x + disperse_y * disperse_y));
-                score += (sx * disperse_x + sy * disperse_y) / norm * P.fan_out_weight * (crowded_out ? P.crowd_fan_mult : 1.0);
+                score += (sx * disperse_x + sy * disperse_y) / norm * P.fan_out_weight;
             }
 
             // 7. Map-specific planner and head-contact avoidance (0 on the general profile)
@@ -3892,12 +4386,6 @@ int main() {
                 if (d <= 2) score -= P.king_repel;
                 // Our queen gets a wider berth (feeders and workers boxed it in).
                 else if (our_queen_seen.x != -1 && d <= P.queen_yield_reach) score -= P.king_repel;
-                // Escort: the two short dragons nearest the queen hold a ring
-                // queen_escort_dist from her (near enough to strike a hunter).
-                if (our_queen_seen.x != -1 && queen_escort) {
-                    int const dq = torus_dist(nxt.x, nxt.y, our_queen_seen.x, our_queen_seen.y, map_w, map_h);
-                    score -= P.queen_escort_weight * std::abs(dq - P.queen_escort_dist);
-                }
                 // Nothing of ours stands next to the queen: boxed in, it dies.
                 if (our_queen_seen.x != -1 && torus_dist(nxt.x, nxt.y, our_queen_seen.x, our_queen_seen.y, map_w, map_h) <= P.queen_yield_reach)
                     score -= P.queen_yield_penalty;
@@ -3968,38 +4456,14 @@ int main() {
 
             // Teamwork: leave an allied head a way out (a feeder closing in on
             // the King is meant to crowd it: it dies there next turn).
+            if (P.queen_room_need > 0 && !queen_dragon && shuts_queen_in(ct, nxt, map_w, map_h, P.queen_room_need, 12))
+                moves[i].is_hard_invalid = true, moves[i].why = __LINE__;
             if (P.ally_cut_penalty > 0 && !(feeding && champ_head.x != -1) && cuts_off_ally(ct, nxt)) {
                 score -= P.ally_cut_penalty;
                 // Refused outright: with our other steps refused by the
                 // softer rules this one won at -60000 and the ally died for
                 // sure (the fallback below then takes any other free tile).
                 if (P.ally_cut_hard) moves[i].is_hard_invalid = true, moves[i].why = __LINE__;
-            }
-
-            // In a crowd the way on is taken before our next turn: half of
-            // our deaths on Schooltime were 2-long dragons with no legal move
-            // in the rich room, a free tile beside them filled by another
-            // head in between. A step whose every onward tile lies next to
-            // another head costs safe_liberty_penalty.
-            Tile const* const lib_tile = moves[i].enters_portal ? nullptr : ct.get_tile(nxt);
-            if (P.safe_liberty_penalty > 0 && !feeding && lib_tile) {
-                Tile const* const nxt_tile = lib_tile;
-                int free_on = 0, safe_on = 0;
-                for (Direction d2 : Direction::get_direction_list()) {
-                    if (d2 == dir.get_opposite() || !nxt_tile->get_edge(d2).is_passable() || g_macro.is_kelp(nxt, d2)) continue;
-                    if (nxt_tile->get_edge(d2).is_portal()) { ++free_on; ++safe_on; continue; }
-                    Position const y = nxt.add_dir(d2);
-                    Tile const* yt = ct.get_tile(y);
-                    if (!yt || yt->get_dragon()) continue;
-                    ++free_on;
-                    bool contested = false;
-                    for (auto const& a : allies)
-                        if (a.is_head && torus_dist(a.pos.x, a.pos.y, y.x, y.y, map_w, map_h) == 1) contested = true;
-                    for (auto const& e : enemies)
-                        if (e.is_head && torus_dist(e.pos.x, e.pos.y, y.x, y.y, map_w, map_h) == 1) contested = true;
-                    if (!contested) ++safe_on;
-                }
-                if (safe_on == 0) score -= P.safe_liberty_penalty * (free_on == 0 ? 2.0 : 1.0);
             }
 
             moves[i].score = score;
@@ -4042,21 +4506,11 @@ int main() {
                                                      visible_pearls, firsts, cfg);
                 if (la.depth >= 2) {
                     // A step every line of which dies is marked down hard
-                    // (when another step lives); the others may get their gut
-                    // check against the best step's (P.lookahead_weight, off
-                    // by default: it lost games the veto alone won).
+                    // (when another step lives).
                     bool some_live = false;
-                    double best_v = -1e18;
-                    for (int i = 0; i < 4; ++i) {
-                        if (!firsts[i] || la.dies[i]) continue;
-                        some_live = true;
-                        best_v = std::max(best_v, la.value[i]);
-                    }
-                    for (int i = 0; i < 4 && some_live; ++i) {
-                        if (!firsts[i]) continue;
-                        if (la.dies[i]) moves[i].score -= P.lookahead_trap_penalty;
-                        else moves[i].score += P.lookahead_weight * (la.value[i] - best_v);
-                    }
+                    for (int i = 0; i < 4; ++i) some_live |= firsts[i] && !la.dies[i];
+                    for (int i = 0; i < 4 && some_live; ++i)
+                        if (firsts[i] && la.dies[i]) moves[i].score -= P.lookahead_trap_penalty;
                 }
             }
         }
@@ -4121,7 +4575,7 @@ int main() {
                     if (!reach) { threat = false; break; }
                 }
             }
-            if (threat && tail_safe && !am_queen && split_child_has_exit(ct, my_body.data(), traced, my_len)) {
+            if (threat && tail_safe && !queen_dragon && split_child_has_exit(ct, my_body.data(), traced, my_len)) {
                 g_site = 2898;
                 turn_split(ct, my_len - 2);
                 finish_turn(ct);
@@ -4172,7 +4626,16 @@ int main() {
         // (the head half is the one in danger, so the default keeps length-2).
         // The queen keeps its front half (the child leaves and frees room).
         // In the last rounds every turn it lives counts: two segments a time.
-        int const shed = am_queen ? (round >= P.queen_stall_round ? 2 : std::max(2, my_len / 2))
+        // Queen split discipline: she keeps 17, 13, 9 or 5 (the lengths where
+        // her free steps per turn, ceil(L / 4), step up), never under 5 if she
+        // can help it; before, she kept the front half (25 -> 13 -> 7 -> 4).
+        auto queen_keep = [&]() {
+            if (P.queen_shed_tiers)
+                for (int keep : {17, 13, 9, 5})
+                    if (my_len - keep >= 2) return keep;
+            return my_len - std::max(2, my_len / 2);
+        };
+        int const shed = queen_dragon ? (round >= P.queen_stall_round ? 2 : my_len - queen_keep())
                        : am_king ? std::clamp(static_cast<int>(std::lround(my_len * P.king_eject_child_frac)), 2, std::max(2, my_len - 2))
                                  : my_len - 2;
         // A child with no step off our tail dies on its first move and takes
@@ -4181,7 +4644,7 @@ int main() {
         // The queen sheds its head only with no free tile to step on (its
         // id stays with the head piece): otherwise the roomiest step below.
         bool queen_has_step = false;
-        if (am_queen) {
+        if (queen_dragon) {
             for (Direction d : dir_list) {
                 if (d == current_facing.get_opposite()) continue;
                 if ((cur_head_tile && !cur_head_tile->get_edge(d).is_passable()) || g_macro.is_kelp(head_pos, d)) continue;
@@ -4190,7 +4653,7 @@ int main() {
                 if (t && !t->get_dragon()) queen_has_step = true;
             }
         }
-        if (my_len >= 4 && !queen_has_step && ct.can_split(shed) && (child_ok || am_queen) && !king_free_step && !body_keep && (safe_forward_move_count == 0 || (assassin_incoming && P.evasion_split && !am_queen))) {
+        if (my_len >= 4 && !queen_has_step && ct.can_split(shed) && (child_ok || queen_dragon) && !king_free_step && !body_keep && (safe_forward_move_count == 0 || (assassin_incoming && P.evasion_split && !queen_dragon))) {
             g_site = 2950;
             turn_split(ct, shed);
             uint64_t p_msg = encode_sonar_64(MSG_PEARL_CLAIM, my_id, head_pos.x, head_pos.y, 2);
@@ -4205,6 +4668,37 @@ int main() {
         // -------------------------------------------------------------------
         // 8. Move Selection & Failsafe Execution
         // -------------------------------------------------------------------
+        // Walk lookahead (P.walk_lookahead moves): the longest walk open from
+        // each step, counting only what we can know: kelp, every body in
+        // sight until its tail has drawn past (g_vacate), our own body
+        // following us. Leaving our window or taking a good portal counts as
+        // out. Replays rewound from each death (oracle.py): on 7% of them the
+        // step taken had no walk on while another step did, and that step
+        // had merely scored lower (flood space counts tiles, not a way
+        // through them: a 2 long dragon dies in a 4 tile nook that passes).
+        int walk[4] = {0, 0, 0, 0};
+        if (P.walk_lookahead > 0 && P.timed_space > 0 && !feeding) {
+            int const cap = std::min(P.walk_lookahead, 14);
+            int deepest = 0;
+            for (size_t i = 0; i < 4; ++i) {
+                if (moves[i].is_hard_invalid) continue;
+                Direction const d = moves[i].dir;
+                if (cur_head_tile && cur_head_tile->get_edge(d).is_portal()) walk[i] = cap;
+                else {
+                    Position const n = head_pos.add_dir(d);
+                    walk[i] = walk_depth(Position(((n.x % map_w) + map_w) % map_w, ((n.y % map_h) + map_h) % map_h), d, cap);
+                }
+                deepest = std::max(deepest, walk[i]);
+            }
+            // A step with no walk on is refused when another has one; a
+            // deliberate dead end (tunnel harvest: we shed our way out) stays.
+            for (size_t i = 0; i < 4; ++i) {
+                if (moves[i].is_hard_invalid || moves[i].cul_de_sac) continue;
+                if (walk[i] < cap && deepest >= cap) moves[i].is_hard_invalid = true, moves[i].why = __LINE__;
+                else if (walk[i] < deepest) moves[i].score -= P.walk_short_penalty * (deepest - walk[i]);
+            }
+        }
+
         MoveCandidate* best = nullptr;
         for (size_t i = 0; i < 4; ++i) {
             if (moves[i].is_hard_invalid) continue;
@@ -4223,6 +4717,9 @@ int main() {
 
                 if (cur_head_tile && cur_head_tile->get_edge(d).is_portal()) {
                     if (portal_exit_blocked(ct, head_pos, d)) continue;
+                    if (P.portal_probe && g_probe_state == 2 && g_probe.dir == d) continue;  // the echo struck a dragon
+                    Position land;
+                    if (queen_dragon && graph_step(ct, head_pos, d, land) && queen_pocket_trap(land)) continue;
                     best = &moves[i];
                     break;
                 }
@@ -4236,13 +4733,6 @@ int main() {
 
                 Tile const* t = ct.get_tile(p);
                 if (t && t->get_dragon()) continue;
-                // Forced towards a tunnel too poor to split out of: die outside
-                // instead of in it (the body would plug the tube). Kelp tunnels
-                // only: a dead end closed by bodies opens as they move (dying
-                // there too lost Prisoners Dilemma 1/16). Off by default: even
-                // kelp-only it lost PD + Schooltime 1/16 vs 9/16 without it.
-                if (P.tunnel_die_outside && moves[i].kelp_tunnel && my_len <= 4 && moves[i].tunnel_pearls < 2) continue;
-
                 // Every move was refused: take the roomiest, measured before
                 // the refusal (flood_space is only filled in for accepted
                 // moves, so it read 0 for all of them and the first free
@@ -4250,6 +4740,21 @@ int main() {
                 // walked into the L and harpooned their length away). A dead
                 // end comes last: it can only be left by shedding the head.
                 int room = std::max(moves[i].flood_space, moves[i].soft_space);
+                // Timed space (timed_space 2): measured again counting the
+                // bodies that will have moved off by the time we get there;
+                // a step from which we can follow our own tail round beats
+                // any other (48 deaths a game came right after this choice).
+                if (P.timed_space == 2) {
+                    g_timed_space = true;
+                    SpaceEvaluation const ts = evaluate_space_safety(ct, p, d, my_len, my_id, my_tail_pos, map_w, map_h);
+                    g_timed_space = false;
+                    room = std::max(room, ts.total_space) + (ts.can_reach_tail ? 500 : 0);
+                }
+                // The longest walk on beats room (a refused step was not measured above).
+                if (P.walk_lookahead > 0 && P.timed_space > 0) {
+                    int const cap = std::min(P.walk_lookahead, 14);
+                    room += 2000 * walk_depth(Position(((p.x % map_w) + map_w) % map_w, ((p.y % map_h) + map_h) % map_h), d, cap);
+                }
                 if (moves[i].soft_dead_end) room -= 1000;
                 // Any room at all beats boxing in an ally (it dies for sure) or
                 // shutting a farmer in its room.
@@ -4257,6 +4762,7 @@ int main() {
                 if (room::occupied_door(ct, chamber_world, p)) room -= 100000;
                 if (P.queen_berth && our_queen_seen.x != -1 &&
                     torus_dist(p.x, p.y, our_queen_seen.x, our_queen_seen.y, map_w, map_h) <= 1) room -= 200000;
+                if (reach_rule && !feeding && enemy_reaches(p)) room -= 50000;
                 if (room > max_salvation_space) {
                     max_salvation_space = room;
                     best = &moves[i];
@@ -4280,7 +4786,6 @@ int main() {
                 bool blocked = (cur_head_tile && !cur_head_tile->get_edge(d).is_passable()) || g_macro.is_kelp(head_pos, d);
                 if (!blocked && occ && occ->is_head()) rank = (occ->get_team() == ct.get_team()) ? -1 : 2;
                 else if (!blocked && !occ) rank = 1;
-                if (P.tunnel_die_outside && rank == 1 && moves[i].kelp_tunnel && my_len <= 4 && moves[i].tunnel_pearls < 2) rank = -1;
                 // Through a portal the tile beside the edge is not where we
                 // land: a locked exit holds an allied head (it would die too).
                 if (!blocked && cur_head_tile && cur_head_tile->get_edge(d).is_portal()) {
@@ -4314,7 +4819,67 @@ int main() {
         }
 
         g_site = fallback == 0 ? 3054 : -fallback;
-        turn_move(ct, final_dir);
+        // Free travel: the first ceil(L / 4) steps of a turn cost nothing, and
+        // the top teams spend them on half their turns (our 9+ long dragons
+        // moved 1.15-1.46 steps a turn to their 2.0). After the step chosen
+        // above, carry on along the walking path towards our nearest pearl
+        // (or the champion we feed) while each step is free, open, clear of
+        // enemy heads and leaves room for the whole body.
+        std::vector<Direction> travel{final_dir};
+        int const travel_free = (my_len + 3) / 4;
+        if (P.free_travel && fallback == 0 && travel_free >= 2 && (!am_queen || P.queen_forage) && !g_just_exited_portal_id_set_this_turn(cur_head_tile, final_dir)) {
+            Position at = head_pos.add_dir(final_dir);
+            Tile const* at_t = ct.get_tile(at);
+            std::vector<Position> goals;
+            if (feeding && feed_goal.x != -1) goals.push_back(champ_head.x != -1 ? champ_head : feed_goal);
+            else {
+                auto const& tp = my_voronoi_pearls.empty() ? visible_pearls : my_voronoi_pearls;
+                for (Position const& p : tp) if (ct.get_tile(p)) goals.push_back(p);
+            }
+            // No pearl to walk to: keep straight on (free_travel_explore), the
+            // same checks at every step. Exploring costs nothing extra.
+            bool const cruise = goals.empty() && P.free_travel_explore && !feeding && !am_queen;  // a foraging queen runs only to pearls
+            bool stop = !at_t || at_t->has_pearl() || (goals.empty() && !cruise);
+            std::vector<Position> walked{at};
+            Direction facing = final_dir;
+            for (int s = 1; s < travel_free && !stop; ++s) {
+                int const here = cruise ? 1 : find_corridor_dist(ct, at, goals, map_w, map_h);
+                int best_d = here;
+                Direction best_dir = facing;
+                Position best_p(-1, -1);
+                for (Direction d : Direction::get_direction_list()) {
+                    if (d == facing.get_opposite()) continue;
+                    Tile const* ft = ct.get_tile(at);
+                    if (!ft || !ft->get_edge(d).is_passable() || ft->get_edge(d).is_portal() || g_macro.is_kelp(at, d)) continue;
+                    Position const nx = at.add_dir(d);
+                    Tile const* nt = ct.get_tile(nx);
+                    if (!nt || nt->get_dragon() || nx == head_pos) continue;
+                    if (std::find(walked.begin(), walked.end(), nx) != walked.end()) continue;
+                    bool near_enemy = false;
+                    for (auto const& e : enemies)
+                        if (e.is_head && torus_dist(nx.x, nx.y, e.pos.x, e.pos.y, map_w, map_h) <= 2) near_enemy = true;
+                    if (near_enemy || (reach_rule && enemy_reaches(nx))) continue;
+                    if (cruise && d != facing && !nt->has_pearl()) continue;  // straight on only
+                    int const dd = (nt->has_pearl() || cruise) ? 0 : find_corridor_dist(ct, nx, goals, map_w, map_h);
+                    if (dd >= best_d) continue;
+                    SpaceEvaluation const sp = evaluate_space_safety(ct, nx, d, my_len, my_id, my_tail_pos, map_w, map_h);
+                    if (sp.is_cul_de_sac || sp.corridor_has_teammate || (!sp.can_reach_tail && sp.total_space < my_len + 4)) continue;
+                    best_d = dd; best_dir = d; best_p = nx;
+                }
+                if (best_p.x == -1) break;
+                travel.push_back(best_dir);
+                walked.push_back(best_p);
+                at = best_p;
+                facing = best_dir;
+                if (Tile const* bt = ct.get_tile(best_p); bt && bt->has_pearl()) stop = true;  // eat, then stop
+            }
+        }
+        if (travel.size() > 1) {
+            g_site = 3055;
+            turn_moves(ct, travel);
+        } else {
+            turn_move(ct, final_dir);
+        }
 
         // -------------------------------------------------------------------
         // 9. 4-Way 64-Bit Sonar Broadcast
@@ -4337,34 +4902,36 @@ int main() {
             ty = g_macro.last_enemy_sighting.y;
         }
 
-        // Trade call: we face an enemy head; wingmen in our beams close in.
-        if (P.wingman && P.wingman_calls && my_len <= 3 && may_trade_q) {
-            for (auto const& e : enemies)
-                if (e.is_head && torus_dist(head_pos.x, head_pos.y, e.pos.x, e.pos.y, map_w, map_h) <= P.wingman_engage) {
-                    msg_type = MSG_TRADE_CALL; tx = e.pos.x; ty = e.pos.y;
-                    break;
-                }
-        }
         uint64_t payload = encode_sonar_64(msg_type, my_id, tx, ty, my_len);
         // Endgame: announce ourselves as champion, or relay the champion we heard.
         // Before the endgame the crown beacon takes every other round, so pearl
         // and enemy reports still get through.
+        // Once the queen is fed (queen_feed_from) her beacon is relayed every
+        // round, and a King that has heard her relays her instead of itself:
+        // on Maze no dragon of ours fed her before r420 (the Kings' own
+        // beacons held the team's single champion record).
+        bool const queen_feed_time = P.queen_rules && P.queen_seek_from > 0 && P.queen_feed_from > 0 && round >= P.queen_feed_from;
+        std::array<uint64_t, 4> relay_dir{};  // split_champion relays (N, E, S, W)
         bool const crown_beacon = round >= P.champ_elect_round || (king_active && round % 2 == 0) ||
-                                  (P.queen_rules && (am_queen || (queen_heard && round % 2 == 0)));
+                                  (P.queen_rules && (queen_dragon || (queen_heard && (round % 2 == 0 || queen_feed_time))));
         if (crown_beacon && !g_macro.isolated_map_confirmed) {
-            if (am_champion || am_king || am_queen) {
+            if (am_champion || (am_king && !(queen_heard && queen_feed_time)) || queen_dragon) {
                 payload = encode_sonar_64(MSG_CHAMPION, my_id, head_pos.x, head_pos.y, my_len) |
-                          (static_cast<uint64_t>(am_queen) << 20);
-            } else if (champ_known && g_champ.hops < CHAMP_MAX_HOPS) {
+                          (static_cast<uint64_t>(queen_dragon) << 20) | (static_cast<uint64_t>(queen_dragon && queen_hunted) << 24);
+            } else if (P.split_champion) {
+                split_relays(relay_dir);
+            } else if (champ_known && g_champ.hops < (g_champ.queen ? P.queen_max_hops : CHAMP_MAX_HOPS)) {
                 payload = encode_sonar_64(MSG_CHAMPION, g_champ.id, g_champ.pos.x, g_champ.pos.y, g_champ.len) |
-                          (static_cast<uint64_t>(g_champ.hops + 1) << 10) | (static_cast<uint64_t>(g_champ.queen) << 20);
+                          (static_cast<uint64_t>(g_champ.hops + 1) << 10) | (static_cast<uint64_t>(g_champ.queen) << 20) |
+                          (static_cast<uint64_t>(g_champ.queen && g_champ.sos) << 24);
             }
         }
 
-        queue_sonar(Direction::NORTH, payload);
-        queue_sonar(Direction::EAST,  payload);
-        queue_sonar(Direction::SOUTH, payload);
-        queue_sonar(Direction::WEST,  payload);
+        {
+            auto const all_dirs = Direction::get_direction_list();
+            for (int k = 0; k < 4; ++k)
+                queue_sonar(all_dirs[k], relay_dir[static_cast<std::size_t>(k)] ? relay_dir[static_cast<std::size_t>(k)] : payload);
+        }
         // Tell teammates when all we see is barren (one beam, turning each
         // round; the champion beacon keeps all four late on).
         if (window_barren && round < P.champ_elect_round) {
