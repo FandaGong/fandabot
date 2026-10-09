@@ -19,6 +19,7 @@
 // in the way and the child can get out with the parent's body in the way.
 
 #include "chamber_tactics.hpp"
+#include "cpu_guard.hpp"
 #include "squeeze.hpp"
 
 #include <algorithm>
@@ -43,6 +44,20 @@ constexpr int SEARCH_BUDGET = 20000;             // nodes per proof
 // judge's CPU limit (two 5-long dragons died of it on Trauma on the ladder).
 constexpr long TURN_BUDGET = 60000;   // about 30M of the 100M (a full single proof costs ~14M)
 inline long g_turn_nodes = 0;
+// Nodes cost more the longer the body (each copies and scans it): 60000 of
+// them ran to 67M for a 25 long dragon. The budget also ends on the turn's
+// clock (cpu_guard.hpp): at g_room_stop every search still running finds
+// nothing, as when the nodes run out.
+inline double g_room_stop = cpu::ROOM_STOP;
+inline bool spent() {
+    if (++g_turn_nodes > TURN_BUDGET) return true;
+    if ((g_turn_nodes & 63) == 0 && cpu::ms() > g_room_stop) g_turn_nodes = TURN_BUDGET + 1;
+    return g_turn_nodes > TURN_BUDGET;
+}
+// Profile::room_split_first (see plan): off, a move that counts on a later
+// split, the part that stays maybe lost, is taken before any split now.
+inline bool g_split_first = true;
+inline bool g_progress = true;     // with a pearl in the room, steps that close on it come first
 constexpr int DOOR_MARGIN = 6;                   // extra rounds the door may be blocked by a passer-by
 
 struct Model {
@@ -177,6 +192,7 @@ namespace detail {
 struct State {
     std::array<int8_t, 40> body{};  // head first; OUTSIDE for segments out of the room
     int len = 0;                    // segments in `body`
+    bool clipped = false;           // the dragon is longer than `body` holds (the rest lie outside: a room has fewer tiles)
     int grow = 0;
     int step = 0;
     uint32_t occ(int n) const {
@@ -199,17 +215,21 @@ struct Search {
     uint32_t extra_block;  // e.g. the other half of a split
     int nodes = 0;
     std::unordered_set<uint64_t> seen;
+    // Tiles another dragon is walking off (a split child): tile j is free
+    // from our move number rel[j] on (0: no such block).
+    int8_t const* rel = nullptr;
+    bool held(int j, int step) const { return rel && step + 1 < rel[j]; }
 
     // Most steps this body can keep moving (up to cap), door or not.
     int survive(State const& s, int cap) {
-        if (s.step >= cap || ++nodes > SEARCH_BUDGET || ++g_turn_nodes > TURN_BUDGET) return s.step;
+        if (s.step >= cap || ++nodes > SEARCH_BUDGET || spent()) return s.step;
         int const head = s.body[0];
         if (head == m.n) return cap;  // out: it lives
         uint32_t const occupied = s.occ(m.n) | m.danger | extra_block;
         int best = s.step;
         for (int d = 0; d < 4 && best < cap; ++d) {
             int const j = m.nb[head][d];
-            if (j < 0 || (occupied >> j & 1u)) continue;
+            if (j < 0 || (occupied >> j & 1u) || held(j, s.step)) continue;
             if (j == m.n && s.step + 1 <= m.door_release) continue;
             State t = s;
             for (int i = std::min(t.len, 39); i > 0; --i) t.body[i] = t.body[i - 1];
@@ -223,7 +243,7 @@ struct Search {
 
     // Steps for the head to reach the door, or -1.
     int run(State const& s) {
-        if (++nodes > SEARCH_BUDGET || ++g_turn_nodes > TURN_BUDGET) return -1;
+        if (++nodes > SEARCH_BUDGET || spent()) return -1;
         int const head = s.body[0];
         if (head == m.n) return 0;
         uint64_t const key = (uint64_t(s.occ(m.n)) << 24) | (uint64_t(head & 0xFF) << 16) |
@@ -232,7 +252,7 @@ struct Search {
         uint32_t const occupied = s.occ(m.n) | m.danger | extra_block;
         for (int d = 0; d < 4; ++d) {
             int const j = m.nb[head][d];
-            if (j < 0 || (occupied >> j & 1u)) continue;
+            if (j < 0 || (occupied >> j & 1u) || held(j, s.step)) continue;
             if (j == m.n && s.step + 1 <= m.door_release) continue;  // someone still on the door
             State t = s;
             // The new head goes in front; the tail leaves unless we grow.
@@ -251,6 +271,7 @@ struct Search {
 inline State state_of(Model const& m, Position const* body, int traced, int len) {
     State s;
     s.len = std::min(len, 39);
+    s.clipped = len > 39;
     for (int i = 0; i < s.len; ++i) s.body[i] = int8_t(i < traced ? m.find(body[i]) : OUTSIDE);
     return s;
 }
@@ -258,9 +279,78 @@ inline State state_of(Model const& m, Position const* body, int traced, int len)
 }  // namespace detail
 
 // Steps for this body to get its head out through the door (-1: no proof).
-inline int escape(Model const& m, detail::State const& s, uint32_t extra_block = 0) {
-    detail::Search search{m, extra_block, 0, {}};
+inline int escape(Model const& m, detail::State const& s, uint32_t extra_block = 0, int8_t const* rel = nullptr) {
+    detail::Search search{m, extra_block, 0, {}, rel};
     return search.run(s);
+}
+
+// The two parts of a split of `st` (child = its last `child` segments,
+// reversed), and when the child's tiles come free for the parent: the child
+// moves later in the round of the split and once every round after, before
+// the parent's move, so its tail tile is free at the parent's first move, the
+// next at its second... (the old proofs held every child tile until the whole
+// child was out of the door, so a parent whose head was shut in by its own
+// body had none, shed its head 2 long and died next to the child's tail).
+// `late`: rounds the child may hold its tail longer (it eats on its way).
+struct Parts {
+    detail::State p, c;
+    int8_t rel[MAX_N] = {};
+    int c_dist = 0;       // the child's way to the door
+    bool c_inside = false;
+};
+inline Parts parts_of(Model const& m, detail::State const& st, int child, int late) {
+    Parts r;
+    int const len = st.len, parent = len - child;
+    r.p.len = parent;
+    r.p.step = st.step + 1;  // the split is the parent's turn
+    for (int i = 0; i < parent; ++i) r.p.body[i] = st.body[i];
+    r.c.len = child;
+    r.c.step = st.step;
+    for (int i = 0; i < child; ++i) r.c.body[i] = st.body[len - 1 - i];
+    int const c_head = r.c.body[0];
+    r.c_inside = c_head != OUTSIDE;
+    r.c_dist = c_head == OUTSIDE || c_head == m.n ? 0 : m.to_door(c_head);
+    for (int i = 0; i < child; ++i)
+        if (r.c.body[i] >= 0 && r.c.body[i] <= m.n) r.rel[r.c.body[i]] = int8_t(std::min(120, r.p.step + child - i + late));
+    return r;
+}
+// A pearl the child's head (a room tile) can step onto at once: eating it
+// keeps its tail where it is one round more.
+inline int child_late(Model const& m, detail::State const& st, int child) {
+    int const c_head = st.body[st.len - 1];
+    if (c_head < 0 || c_head >= m.n) return 0;
+    uint32_t const occ = st.occ(m.n) | m.blocked;
+    for (int d = 0; d < 4; ++d) {
+        int const j = m.nb[c_head][d];
+        if (j >= 0 && j < m.n && !(occ >> j & 1u) && detail::grows(m, j, st.step)) return 1;
+    }
+    return 0;
+}
+
+// A split now after which the parent can walk on behind the child (its tiles
+// come free one a round) and out, and the child gets out past the parent.
+// Tried when no split passes the stricter test above. The smallest parent
+// that works: its head is in the tight spot, the child has the way out.
+inline int trailing_split(Controller const& ct, Model const& m, detail::State const& now, int len) {
+    if (len < 4 || !ct.can_split(2)) return 0;
+    if (now.clipped || len > now.len) return 0;  // longer than the model holds: see safe_split
+    for (int child = len - 2; child >= 2; --child) {
+        if (!ct.can_split(child)) continue;
+        int const late = child_late(m, now, child);
+        Parts const s = parts_of(m, now, child, late);
+        Model mp = m;
+        mp.door_release = std::max(m.door_release, s.c_dist + child + 1 + late);
+        if (escape(mp, s.p, 0, s.rel) < 0) continue;
+        if (!s.c_inside) return child;
+        uint32_t p_occ = s.p.occ(m.n);
+        if (s.p.body[0] >= 0 && s.p.body[0] < m.n)
+            for (int d = 0; d < 4; ++d) {
+                int const j = m.nb[s.p.body[0]][d];
+                if (j >= 0 && j < m.n && !s.rel[j]) p_occ |= 1u << j;
+            }
+        if (escape(m, s.c, p_occ) >= 0) return child;
+    }
+    return 0;
 }
 
 // A split (child size) after which both parts provably get out, or 0. The
@@ -268,6 +358,14 @@ inline int escape(Model const& m, detail::State const& s, uint32_t extra_block =
 // moves last this round. The largest parent that works is kept: it farms on.
 inline int safe_split(Controller const& ct, Model const& m, detail::State const& now, int len) {
     if (len < 4 || !ct.can_split(2)) return 0;
+    // A dragon longer than the model holds (39 segments): no proof, and the
+    // general logic sheds it out. The loops below ran on its real length,
+    // off the end of `body`: from 41 long they read and wrote what lay
+    // behind it, and from 45 the parent's copy overwrote its own length and
+    // the search ran off the stack. The process died, and the dragon with
+    // it (72 crash reports, every one here; on rich generated maps up to 38
+    // dragons a game, each 45+ long, ours and the opponent's alike).
+    if (now.clipped || len > now.len) return 0;
     for (int child = 2; child <= len - 2; ++child) {
         if (!ct.can_split(child)) continue;
         int const parent = len - child;
@@ -307,12 +405,12 @@ inline int safe_split(Controller const& ct, Model const& m, detail::State const&
 // door: it grows to 4 inside and splits (2 loop on, 2 walk out), so the
 // room ends up with more dragons. The old proof looked only at a split right
 // now and never let 2-3 long dragons in.
-// extra: tiles a split child still holds, for its first extra_steps steps
-// (it walks out through the door and frees them).
+// rel: tiles a split child is walking off, and the move from which each is
+// free (see Parts).
 // sacrifice: a split whose child walks out is enough, the part that stays
 // may be lost later (a harvest, like the harpoon's tip).
-inline bool escape_or_split(Controller const& ct, Model const& m, detail::State const& s, uint32_t extra = 0,
-                            int extra_steps = 0, int depth = 2, int budget = 3000, bool sacrifice = false);
+inline bool escape_or_split(Controller const& ct, Model const& m, detail::State const& s, int8_t const* rel = nullptr,
+                            int depth = 2, int budget = 3000, bool sacrifice = false);
 
 // A split of `st` whose child walks out and whose parent (staying) can in
 // turn get out, possibly through a split of its own (depth more levels).
@@ -321,31 +419,24 @@ inline bool split_then_out(Controller const& ct, Model const& m, detail::State c
     // judge our length now (2-3 at the door: never).
     int const len = st.len;
     if (len < 4 || ct.get_unit_count() + 2 > ct.unit_limit) return false;
+    if (st.clipped) return false;  // its real tail is not in the model: no split can be proven
     for (int child = 2; child <= len - 2; ++child) {
-        int const parent = len - child;
-        detail::State p, c;
-        p.len = parent;
-        for (int i = 0; i < parent; ++i) p.body[i] = st.body[i];
-        c.len = child;
-        for (int i = 0; i < child; ++i) c.body[i] = st.body[len - 1 - i];
+        int const late = child_late(m, st, child);
+        Parts const s = parts_of(m, st, child, late);
         Model mp = m;
-        int const c_head = c.body[0];
-        int const c_dist = c_head == OUTSIDE ? 0 : (c_head == m.n ? 0 : m.to_door(c_head));
-        mp.door_release = std::max(m.door_release, c_dist + child + 1);
-        uint32_t const child_occ = c_head == OUTSIDE ? 0u : c.occ(m.n);
-        bool child_out = c_head == OUTSIDE;
+        mp.door_release = std::max(m.door_release, st.step + s.c_dist + child + 1 + late);
+        bool child_out = !s.c_inside;
         if (!child_out) {
-            uint32_t p_occ = p.occ(m.n);
-            if (p.body[0] >= 0 && p.body[0] < m.n)
+            uint32_t p_occ = s.p.occ(m.n);
+            if (s.p.body[0] >= 0 && s.p.body[0] < m.n)
                 for (int d = 0; d < 4; ++d) {
-                    int const j = m.nb[p.body[0]][d];
-                    if (j >= 0 && j < m.n) p_occ |= 1u << j;
+                    int const j = m.nb[s.p.body[0]][d];
+                    if (j >= 0 && j < m.n && !s.rel[j]) p_occ |= 1u << j;
                 }
-            child_out = escape(m, c, p_occ) >= 0;
+            child_out = escape(m, s.c, p_occ) >= 0;
         }
-        // The child holds its tiles until it has walked out (its length plus
-        // its way to the door).
-        if (child_out && (sacrifice || escape_or_split(ct, mp, p, child_occ, c_dist + child + 1, depth - 1, 1500))) return true;
+        // The parent walks on behind the child as its tiles come free.
+        if (child_out && (sacrifice || escape_or_split(ct, mp, s.p, s.rel, depth - 1, 1500))) return true;
     }
     return false;
 }
@@ -357,22 +448,22 @@ inline bool split_then_out(Controller const& ct, Model const& m, detail::State c
 // the door: it grows to 4 inside and splits (2 loop on, 2 walk out), grows
 // again and splits again, so the room ends up with more dragons. The old
 // proof looked only at a split right now and never let 2-3 long dragons in.
-inline bool escape_or_split(Controller const& ct, Model const& m, detail::State const& s, uint32_t extra,
-                            int extra_steps, int depth, int budget, bool sacrifice) {
+inline bool escape_or_split(Controller const& ct, Model const& m, detail::State const& s, int8_t const* rel,
+                            int depth, int budget, bool sacrifice) {
     std::unordered_set<uint64_t> seen;
     int nodes = 0;
     auto dfs = [&](auto&& self, detail::State const& st) -> bool {
-        if (++nodes > budget || ++g_turn_nodes > TURN_BUDGET) return false;
+        if (++nodes > budget || spent()) return false;
         int const head = st.body[0];
         if (head == m.n) return true;
         if (depth > 0 && st.len >= 4 && split_then_out(ct, m, st, depth, sacrifice)) return true;
         uint64_t const key = (uint64_t(st.occ(m.n)) << 24) | (uint64_t(head & 0xFF) << 16) |
                              (uint64_t(std::min(st.len, 63)) << 8) | uint64_t(std::min(st.step, 255));
         if (!seen.insert(key).second) return false;
-        uint32_t const occupied = st.occ(m.n) | m.danger | (st.step < extra_steps ? extra : 0u);
+        uint32_t const occupied = st.occ(m.n) | m.danger;
         for (int d = 0; d < 4; ++d) {
             int const j = m.nb[head][d];
-            if (j < 0 || (occupied >> j & 1u)) continue;
+            if (j < 0 || (occupied >> j & 1u) || (rel && st.step + 1 < rel[j])) continue;
             if (j == m.n && st.step + 1 <= m.door_release) continue;
             detail::State t = st;
             for (int i = std::min(t.len, 39); i > 0; --i) t.body[i] = t.body[i - 1];
@@ -431,6 +522,7 @@ bool find_room(Controller const& ct, World const& world, Position head, Model& m
 template <class World>
 Decision plan(Controller const& ct, World const& world, Position const* body, int traced, int len) {
     g_turn_nodes = 0;
+    g_room_stop = std::min(cpu::ms() + cpu::ROOM_SPAN, cpu::ROOM_STOP);
     Decision r;
     Model m;
     if (!find_room(ct, world, body[0], m)) return r;
@@ -451,22 +543,40 @@ Decision plan(Controller const& ct, World const& world, Position const* body, in
     //      margin filled rooms with children that could not get out).
     Model robust = m;
     robust.door_release = m.door_release + DOOR_MARGIN;
-    auto pick = [&](Model const& mm, bool leaving) {
+    enum Proof { WALK, SPLIT_LATER, SACRIFICE };
+    // Steps to the nearest pearl lying in the room (bodies ignored), 99: none.
+    int to_pearl[MAX_N];
+    {
+        int q[MAX_N], qh = 0, qt = 0;
+        std::fill(to_pearl, to_pearl + MAX_N, 99);
+        for (int i = 0; i < m.n; ++i)
+            if (m.pearl[i]) { to_pearl[i] = 0; q[qt++] = i; }
+        while (qh < qt) {
+            int const u = q[qh++];
+            for (int k = 0; k < 4; ++k) {
+                int const v = m.nb[u][k];
+                if (v < 0 || v >= m.n || to_pearl[v] != 99) continue;
+                to_pearl[v] = to_pearl[u] + 1;
+                q[qt++] = v;
+            }
+        }
+    }
+    // closing: only steps that eat or bring the head nearer a pearl.
+    auto pick = [&](Model const& mm, bool leaving, Proof proof, bool closing = false) {
         int best = -1, best_score = -1000000;
         for (int d = 0; d < 4; ++d) {
             int const j = m.nb[head][d];
             if (j < 0 || ((now.occ(m.n) | m.blocked) >> j & 1u)) continue;
             if (j == m.n && !m.door_free()) continue;
             if (j < m.n && (m.danger >> j & 1u)) continue;  // a head beside it may take it first
+            if (closing && (j == m.n || to_pearl[j] >= to_pearl[head])) continue;
             detail::State t = now;
             for (int i = std::min(t.len, 39); i > 0; --i) t.body[i] = t.body[i - 1];
             t.body[0] = int8_t(j);
             if (detail::grows(m, j, 0) && t.len < 39) t.len++;
             t.step = 1;
             int out = j == m.n ? 0 : escape(mm, t);
-            // Out through a later split, the staying part maybe the price
-            // (tried only after every full way out has failed).
-            if (out < 0 && escape_or_split(ct, mm, t, 0, 0, 2, 3000, true)) out = 30;
+            if (out < 0 && proof != WALK && escape_or_split(ct, mm, t, nullptr, 2, 3000, proof == SACRIFICE)) out = 30;
             if (out < 0) continue;
             int score = (pearls_left && !leaving) ? (m.pearl[j] ? 1000 : 0) - out : -out * 10;
             if (j == m.n && pearls_left && !leaving) score -= 500;  // don't walk out on a meal
@@ -474,20 +584,57 @@ Decision plan(Controller const& ct, World const& world, Position const* body, in
         }
         return best;
     };
-    int best = pick(robust, false);
-    if (best < 0) best = pick(m, true);
-    if (best >= 0) {
+    auto move = [&](int best) {
         r.kind = Decision::MOVE;
         r.dir = Direction::get_direction_list()[best];
         return r;
+    };
+    Proof const first = g_split_first ? WALK : SACRIFICE;
+    int best = -1;
+    if (g_progress && g_split_first && to_pearl[head] < 99) {
+        // A pearl lies in here: go and eat it, on foot if that is proven,
+        // else counting on a later split; failing both, leave. The walk
+        // proof alone preferred any step that kept the door in reach, so a
+        // 2-long dragon circled a 2x2 for 28 rounds beside two pearls whose
+        // nook needed a split to get back out of (Tower Defense centre).
+        best = pick(robust, false, WALK, true);
+        if (best < 0) best = pick(robust, false, SPLIT_LATER, true);
+        // Leaving: the quickest way out as things stand comes before the
+        // one that allows for the door being held. Asked for every turn,
+        // that margin was always still to come, so the way out it proved
+        // was one more lap of the room: a 2-long worker lapped a 2x2 for
+        // 102 turns beside a pearl it had no proof for (Tower Defense).
+        if (best < 0) best = pick(m, true, WALK);
+        if (best < 0) best = pick(robust, true, WALK);
+    } else if (!pearls_left) {
+        // Bare: out, the same way.
+        best = pick(m, true, first);
+        if (best < 0) best = pick(robust, false, first);
+    } else {
+        best = pick(robust, false, first);
+        if (best < 0) best = pick(m, true, first);
     }
+    if (best >= 0) return move(best);
 
-    // 2. No move is safe: a split whose two parts both get out.
-    int const child = safe_split(ct, m, now, len);
+    // 2. No move keeps a way out on foot: a split whose two parts both get
+    // out, the parent behind the child if need be. Before any move that
+    // counts on a later split: those walked on eating (4, 5, 6, 7 long)
+    // until the head was shut in by its own body, then shed it 2 long to die
+    // (Tower Defense centre rooms: 20 heads a game, 3 of 8 splits).
+    int child = safe_split(ct, m, now, len);
+    if (child == 0 && g_split_first) child = trailing_split(ct, m, now, len);
     if (child > 0) {
         r.kind = Decision::SPLIT;
         r.child = child;
         return r;
+    }
+    // 2b. A move with a way out through a later split: first one that loses
+    // nothing, then one where the part that stays may be the price.
+    for (Proof proof : {SPLIT_LATER, SACRIFICE}) {
+        if (!g_split_first) break;
+        best = pick(robust, false, proof);
+        if (best < 0) best = pick(m, true, proof);
+        if (best >= 0) return move(best);
     }
 
     // 3. No proof at all (the door is held, or others crowd us): stay alive
@@ -545,6 +692,7 @@ int entry_pearls(Controller const& ct, World const& world, Position const* body,
     if (m.blocked & ((1u << m.n) - 1)) return -1;
     detail::State s;
     s.len = std::min(len, 39);
+    s.clipped = len > 39;
     s.body[0] = int8_t(m.find(entry));
     // Growing on the entry keeps the tail where it was: one more segment
     // (it was left unset, i.e. on room tile 0, the entry itself, so no room
@@ -561,7 +709,7 @@ int entry_pearls(Controller const& ct, World const& world, Position const* body,
     // pearls the part that stays may be the price (a 2 long entering a full
     // 2x2 comes out as two 2s and leaves one 2 behind: +1 dragon, +2 length).
     if (escape(m, s) < 0 && safe_split(ct, m, s, len) == 0 &&
-        !escape_or_split(ct, m, s, 0, 0, 2, 3000, pearls >= harvest_min_pearls))
+        !escape_or_split(ct, m, s, nullptr, 2, 3000, pearls >= harvest_min_pearls))
         return -1;
     return pearls;
 }

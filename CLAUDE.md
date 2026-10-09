@@ -1,3 +1,9 @@
+EXPLORE THE ENTIRE MAP, EVEN IF ON OPPONENT’S SIDE, FIRST TO A PEARL FIELD ESSENTIAL KEEPS IT 
+NAVIGATE WELL, DONT BUMP INTO OR TRAP EACH OTHER
+TRADE WELL, BE AGGRESSIVE
+QUEEN NEEDS TO NOT DIE
+QUEEN/CHAMPION NEEDS TO BE LONG
+
 1. Game Structure & Scoring
 Rounds & Turns: Matches last up to 500 rounds. In each round, every living dragon takes a turn in ascending order of dragon ID.
 Process Model: Each dragon runs as an independent OS process with ~25 ms execution time per turn. There is zero shared memory; dragons cannot communicate via variables.

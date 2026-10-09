@@ -41,6 +41,11 @@ struct Config {
     bool first_single = false;  // the first turn is one step (the nest's look ahead)
     bool tail_fixed = false;    // our tail is out of sight: the known part of the body stays put
     bool first_portals = false; // the first turn may cross a portal (its far side is out of sight)
+    // This turn's steps stay on tiles we can see (3 tiles round the head):
+    // beyond them a body is not in `blocked`, and a 36-long queen with nine
+    // free steps fled four tiles west into one of ours she could not see
+    // (Autarky v horse, round 495).
+    bool first_in_sight = true;
     int min_enemy_len = 4;      // an enemy is taken to be at least this long (its tail may be out of sight)
     int max_burst = 3;
     int burst_bonus = 0;        // steps past the paid burst a hunter may have (a pearl on its way)
@@ -223,11 +228,19 @@ struct Flight {
         double best = -1e18;
         std::vector<Direction> path;
         int first_d = 0;
+        Position const origin = pos(seg[head_i]);
         auto walk = [&](auto&& self, int k, double carried) -> void {
             int const head = seg[head_i];
             for (int d = 0; d < 4; ++d) {
                 int const n = step(head, d);
                 if (n < 0 || !free_tile(n)) continue;
+                if (t == 1 && cfg.first_in_sight) {
+                    Position const at = pos(n);
+                    int dx = std::abs(at.x - origin.x), dy = std::abs(at.y - origin.y);
+                    dx = std::min(dx, w - dx);
+                    dy = std::min(dy, h - dy);
+                    if (std::max(dx, dy) > 3) continue;
+                }
                 if (t >= 2 && ally_next[n]) continue;
                 if (t == 1 && !cfg.first_portals && world.portal(pos(head), Direction::get_direction_list()[d])) continue;
                 if (k == 0) first_d = d;

@@ -82,7 +82,7 @@ struct Profile {
     // (eliminated 7/10). 0: off. Self-play vs off: 6 from r0 66-114 (maps
     // starting with 1-3 dragons never traded), 4 from r40 89-91 (it rarely
     // triggers against ourselves; it is for collapses vs stronger bots).
-    int survive_units = 4;
+    int survive_units = 0;
     int survive_from_round = 40;   // not before: maps start with 1-3 dragons
     bool survive_flee = true;      // survivors also flee enemy heads
     int min_trade_units(int round) const {
@@ -107,6 +107,17 @@ struct Profile {
     // Bad portals (main.cpp): the first dragon through a portal warns the
     // team off it when the far side is barren or an enemy head waits there.
     bool portal_probe = true;        // step through a portal only after a clear sonar echo from that edge
+    // Portal pockets, by bit: 1 no step into a nook inside; 2 / 4 onto a tooth
+    // / the tile before it only when nothing else is left (inside); 8 the same
+    // outside, at the way out's landing; 16 no wait for an echo with no other
+    // way on. Off: the deaths on portal tiles are the price of the harvest.
+    // Queen of Spades v the reference bot, 12 games: all bits 2-10 (deaths on
+    // portal tiles 19.8 -> 5.8 a game, pearls eaten inside 231 -> 167); bits
+    // 1+4+16 5-7 (13.3, 190); bits 1, 16 alone change nothing (6-6). On the
+    // ladder the map is 28-2 as it is: we eat 1.7 times what opponents do in
+    // those pockets.
+    int pocket_airlock = 0;
+    bool portal_last_resort = true; // with every other move fatal, through a portal unless an allied head is known to be on its landing (Queen of Spades: no change, 7-5 v 6-6, deaths on portal tiles 20.6 v 19.8)
     bool portal_warnings = true;
     // Dragons this long don't count an unseen portal as a way out (space
     // check and exits): the far side may be blocked.
@@ -128,6 +139,13 @@ struct Profile {
 
     // Map-knowledge planner (only active once the map is identified).
     double plan_weight = 0;          // score per BFS step of progress toward the target
+    // ...times this. At 450 a step the pull was lost in the other terms
+    // (they differ by 1000-2000 between directions): on Australia, whose
+    // start is a kelp box with only portals out, both teams' planners named
+    // the fountain through the portal and the dragons random-walked in the
+    // box (server v aAah: 15 pearls by r50 to their 62, 24% of the map ever
+    // visited to their 95%).
+    double plan_gain = 1.0;
     double fountain_bias = 0.0;        // extra value per unit spawn rate (fast-respawning tiles)
     double enemy_side_value = 0.8256;
     // Planner: tiles about equally far (walking) from both spawns are worth
@@ -184,11 +202,46 @@ struct Profile {
     // own in sight walks towards the nearest one (score per step closer).
     int fountain_gap = 4;
     double fountain_pull = 600.0;
+    double fountain_scarce_mult = 4.0;       // the pull times up to this on ground with almost no other spawner (1: off); 4 with density 0.20: 57-45 then 57-79 on the ladder maps, weakhold alone 15-5 then 7-13
+    double fountain_scarce_density = 0.10;   // ...spawner share of the tiles seen at or above which the factor is 1
+    double fountain_scarce_explored = 0.5;   // ...share of the map seen (mirror counted) from which the factor starts to rise
     double tunnel_value = 6000.0;
     // Rooms (room.hpp): enter one-door rooms only with a proven way out and
     // farm them (off: rooms are left to the old space rules), and the score
     // per pearl for entering a safe room.
     bool rooms = true;
+    // Never step into a one-tile hole (main.cpp one_tile_hole), nor into a
+    // one-wide dead end in sight to its tip with at most dead_end_max_pearls
+    // pearls in it (mark_poor_ends).
+    bool no_holes = true;
+    int dead_end_max_pearls = -1;   // -1: off. 1 kept dragons out of Autarky's trenches and the Maze dead ends: 0-6, 0-6, weakhold 0-6
+    double dead_end_poor_rate = 0.0;  // known map: a dead-end branch spawning fewer pearls a round than this is poor
+    // Inside a room with no way out on foot, split at once (both parts
+    // proven out, the parent walking on behind the child) before any move
+    // that counts on a later split (room.hpp plan).
+    // No-safe-move shed (main.cpp, 7): a head shut in by its own body keeps
+    // the segments up to the one beside it, so the child's first step frees
+    // that tile and the head walks on (it kept 2 and died next round).
+    // Tower Defense, 48 games each: heads lost the round after a split in
+    // the centre 41 -> 18 a game; 33-15 v the bot without the two.
+    bool room_split_first = true;
+    bool room_progress = true;       // in a room with a pearl, close on it (split-later proof allowed) or leave; never circle
+    bool shed_rescue = true;
+    // A dragon this long keeps its head piece at the no-safe-move shed
+    // (main.cpp, 7; 0: off): it stands still by splitting 2 off its tail when
+    // the body in its way is about to leave (at most shed_wait_turns in a
+    // row), and a child just born of a shed does not shed again while it has
+    // a free tile to step on.
+    int shed_wait_len = 0;  // 8: 52-56 on nine big maps, Portals 2-10 and 6-6; a shed child keeps 7 of 24 after 20 rounds (4 of 19 before)
+    int shed_wait_turns = 2;
+    int long_keep_round = 0;         // from here a dragon of long_keep_len or more enters and harvests no dead end (0: off; the user prefers the head split in chamber_tactics.hpp harpoon)
+    int long_keep_len = 10;
+    int shed_only_boxed_len = 8;     // a dragon this long sheds only with no free tile to step on (0: Kings only): 57-51 v without on nine big maps, 39-33 v H4 (without: 36-36)
+    int reach_outnumbered_len = 0;   // shorter dragons keep out of enemy reach while locally outnumbered, from this length (0: off); 3: 53-67, v H4 35-45 (without: 40-40)
+    int queen_walk = 8;              // nest step: moves of walk on wanted behind it (0: off)
+    double queen_walk_weight = 20000.0;  // ...per move short
+    int queen_crown_leash = 10;      // the crowned queen keeps within this many steps of her spawn (0: off); 56-52, mostly the same games
+    bool shed_no_cascade = true;
     double room_value = 6000.0;
     // Portal guillotine: an expendable worker (length <= max_len) camps the
     // exit of a portal that a visibly longer enemy head (by min_gain) stands
@@ -219,14 +272,92 @@ struct Profile {
     // never trades or sheds its head; the others strike the enemy queen.
     bool queen_rules = true;
     double queen_flee_mult = 3.0;
+    bool wedge_split = false;         // a long dragon with only a dead end ahead sheds from the tail or splits mid-body (main.cpp 5d)
+    int king_units_short = -1;        // no King (long dragon) before r380 while the team is more than this many units short of max_units: small dragons until the cap (-1: off)
+    // Unseen maps (no entry in map_db): the layout is learned as it comes
+    // into sight (kelp and portal edges, unknown = open) and the planner
+    // runs on it at learn_plan_weight a step, valuing ground by what this
+    // dragon has seen spawn. Without it an unseen map is played with no
+    // planner at all: 19-49 v the same bot with its map knowledge, 29 pearls
+    // by r50 to 47. 0: off.
+    double learn_plan_weight = 1500.0;
+    // ...every dragon scouts its own way: unseen ground within 60 degrees of
+    // its bearing (golden angle x id) is worth learn_sector times as much (1: off).
+    double learn_sector = 1.0;
+    bool learn_tables = true;       // the tables built from a known map (pocket sizes, dead-end depth, corridor widths) are rebuilt from the learned one as it grows
+    bool learn_known_base = false;   // the learned map plays with known_base()'s settings
+    bool learn_refill = false;       // ...with refill_spots()
+    bool learn_pockets = false;      // ...with pocket_appetite()
+    // ...finds are passed on (MSG_RICH on one turning beam, and the symmetry
+    // on the same beam every other round): a window holding learn_rich_min
+    // spawner tiles or more is rich ground; a dragon that has not seen it
+    // values the unseen tiles there (0: off).
+    int learn_rich_min = 0;
+    // ...and on a team that starts with this many dragons or fewer the queen
+    // works like the rest (she is half the team): 0 off.
+    int learn_queen_works = 2;
+    int learn_queen_until = 6;
+    int min_gap = 0;                 // a dead end with fewer tiles than this is never entered while there is another way on (0: off)
+    bool min_shed = false;            // boxed in, the queen, a King or a champion sheds 2, not half or more (18-14, queen alive 19 v 14)
+    bool queen_veto = false;          // no queen move ends within reach of an enemy head in sight if a step or standing still does not (main.cpp queen_veto)
+    bool queen_room_veto = false;     // ...nor in a space with fewer tiles to walk on than her length + 3 (queen_space), when another step has more
+    int queen_alone_units = 2;        // with this many dragons or fewer the queen plays as a worker (0: off)...
+    int queen_alone_until = 5;        // ...until the team is this strong again
+    bool queen_spin = true;          // the hold keeps the same tiles and takes the most open block (user, 2026-10-09; untested by request)
+    bool queen_no_crevice = true;    // the nest gives no pearl bonus on, and keeps off, a tile with two open sides or fewer or one way on
+    bool queen_wall = true;          // teammates treat every tile touching the queen's head (corners too) as kelp
+    bool queen_hold = true;          // calm, the queen laps a 2 x k block of open tiles instead of wandering (main.cpp, site 5105)
+    int queen_hold_meal = 3;         // ...unless a pearl lies this near (she goes and eats it)
+    // Switches for the 2026-10-08 changes that had none (each on = as shipped in v171).
+    bool ally_portal_ban = false;     // no teammate takes a portal landing within queen_yield_reach of our queen
+    bool pit_entry_seen = false;      // a dead end all in sight: enter only if length + pearls lying or due there reaches 4
+    bool yield_slope = false;         // the queen berth costs more the nearer (false: the same on every tile within reach)
+    bool queen_portal_escape = true; // boxed in, the queen crosses a portal whose far side is known free before shedding
+    bool tip_keep2 = false;           // the tunnel rule never leaves a 3-long head at the tip
+    bool queen_meal = false;         // capped part of the game: she eats only pearls that are surely hers and keeps them (main.cpp queen_sure_meal)
+    int queen_meal_reach = 3;
+    int queen_meal_clear = 8;
+    int revisit_after = 0;           // no pearl of ours in sight: walk to remembered spawn tiles not seen for this many rounds (0: off)
+    double revisit_weight = 0.6;     // ...at this share of a real pearl's pull
+    bool queen_sight_dead_end = true; // the queen refuses dead ends and small pockets she can see (no_go), on any map
+    int queen_pocket_max = 8;
+    // A 6+ long dragon lying from one dead end to another splits mid-body
+    // (the wedge rule's third case alone; Prisoners Dilemma's starter). On
+    // the ladder that map went 10-8 in the versions whose starter split at
+    // round 0 and 1-7 in those where it did not (3-4 units all game against
+    // 13-28). The reference bot does not split there and beats the split
+    // 2-6 on the r500 tiebreak, so local runs against it understate this.
+    bool wedge_mid = true;
+    int wedge_mid_until = 40;        // ...in the opening only, and never a champion (all game it halved 10+ long dragons about 24 times a game after r250 on Schooltime: final longest 45 v 74, 1-7)
+    bool split_joint = false;        // no growth split while parent and child would share one closed region (alone 30-18 on six maps against 24-24; in the full build 36-32 and 27-41 where the build without it made 38-30 and 30-38; splits with both halves dead on Queen of Spades 1.9 a game v 1.5: no gain, off)
+    bool no_follow_dead_end = false; // no step into a closed region a teammate's head is in or beside (child-only: 19-29 on six maps against 24-24, Islands 2-6, Maze 1-7: off)
+    int no_follow_cap = 12;
+    int no_follow_age = 3;           // ...only for a split child in its first turns (0: every dragon)
+    bool corridor_head_on = false;   // no step into a one-wide corridor whose first occupant ahead is a teammate's head
     bool queen_strike = true;
+    // Their queen is followed, not only struck on sight: with no queen in
+    // sight a team report of her up to queen_follow_age rounds old is the
+    // target, at queen_hunt_pull a step (crown_strike_pull, 2500, lost to
+    // the pearl and planner terms). Not into a crowd: with queen_crowd or
+    // more other enemy heads within 3 of her she is left alone.
+    int queen_follow_age = 4;        // 0: on sight only
+    int queen_follow_len = 3;        // ...followers this long at most
+    int queen_follow_reach = 12;     // ...and this near the report
+    double queen_hunt_pull = 5000.0;
+    int queen_crowd = 3;
+    // Our queen keeps off tiles with a portal edge (either side of a pair):
+    // whatever comes through lands on her or beside her unseen. 16 of 152
+    // queen deaths in 250 server games were on one.
+    double queen_portal_tile = 30000.0;  // nest and general move: penalty; flight: such tiles count as walls (0: off)
+    bool queen_last_check = true;    // a single queen step never ends within 2 of an enemy head in sight, or in a corner, when another step does not (queen_safe_step)
     int queen_guard_reach = 4;       // enemy heads this near our queen are hunted by whoever sees both
     int queen_escape_reach = 6;      // an enemy head this near: the queen runs with its free steps (0 = off)
-    int queen_len_cap = 5;           // before queen_cap_until the queen drops its tail past this + 4 (0 = off)
-    int queen_cap_until = -1;        // -1: the map's feed_round
-    int queen_late_cap = 5;          // ...and past this + 4 afterwards (12: a 10-long queen shut itself in a Maze nook)
+    int queen_len_cap = 2;           // 0: she eats what she finds from the start (user: no avoiding pearls). 2 until r250 before; uncapped with standby 999: 19-13, queen alive 18 v 14, final length 5.1 v 2.5
+    int queen_cap_until = 250;        // -1: the map's feed_round. From here she eats what she finds (uncapped from the start: alive at r250 in 78 games v 94)
+    int queen_late_cap = 0;          // ...and past this + 4 afterwards (12: a 10-long queen shut itself in a Maze nook)
     int queen_final_round = 455;     // from here no cap: with both queens alive the longer one wins (lost 6 v 8 and 3 v 12)
     int queen_cap_slack = 2;         // the tail is dropped at cap + slack
+    double queen_full_pearl_penalty = 20000.0;  // nest step onto a pearl when she is not hungry
     // Crowned queen (main.cpp 2b): from this round the queen is the champion
     // itself and the team feeds it (-1: the map's champ_elect_round, 0: never,
     // the nest to the end). Self-play v the build without, 48 games on 12
@@ -237,14 +368,14 @@ struct Profile {
     int queen_seek_from = 0;         // from here dragons that cannot hear her walk to her last place / spawn and feed her (0 = off); v v135: 350 44-58, feed_round 46-56, 450 47-55 (55-47 v H4)
     int queen_feed_from = 0; // the team feeds the queen (nest, uncapped) from this round (0: from the crown). Mostly inert while her beacon rarely reaches the team (beacon_every_turn 0); with the beacon on, 0 is better
     int queen_crown_min_len = 5;     // shorter: it keeps to the nest (uncapped, fed) until it has grown
-    int queen_yield_reach = 3;       // the others keep this far from our queen's head
+    int queen_yield_reach = 5;       // the others keep this far from our queen's head
     double queen_yield_penalty = 40000.0;
     int queen_alert_reach = 9;       // the nest keeps this far from the last enemy the team reported
     int queen_alert_age = 12;
     bool queen_nest = true;          // 5q nest policy (see main.cpp)
     // Schooltime 11-3 and 24-8, Devil 7-7 and 23-13, Trauma 9-5 and 18-18
     // (the only maps where a free 4-long queen starts).
-    bool queen_open_split = true;    // a 4-long queen splits 2 + 2 on round 0
+    bool queen_open_split = true;   // off 2026-10-08 (user: the queen never splits in half; she eats now). Was: a 4-long queen gives 2 to the workforce on round 0
     // 5r: dragons this long run from enemy heads with the flight search (0 = off).
     // Reach rule (main.cpp): a dragon this long never ends its turn where a
     // visible enemy head can step onto it next turn (0 = off).
@@ -298,6 +429,23 @@ struct Profile {
     int late_arrival_until = 40;
     int late_arrival_margin = 3;
     int prior_window = 40;
+    // Opening book (maps with priors): the richest open_zones places on the
+    // map (spawns a round within open_radius steps on foot, at least
+    // open_spacing apart) are shared out among our starters, nearest pair
+    // first: one to each portal pocket, the rest in proportion to the
+    // zones' worth. Every starter walks
+    // straight to its own until it is open_arrive steps away or round
+    // open_until. Every dragon works the same table out from the map file,
+    // so nothing is said. Without it all of them named the same nearest
+    // pocket and the team was still round its spawn at r40 (Australia v dev
+    // test 1: their heads in both fields by r20, ours 0-3 there at r60).
+    int open_zones = 0;
+    int open_until = 70;
+    int open_arrive = 3;
+    int open_spacing = 8;
+    int open_radius = 6;             // a zone's worth: spawns a round within this many steps on foot
+    double open_min_share = 0.2;     // ...of the richest zone's, or it is no zone
+    double open_away = 0.25;         // once there, ground outside the zone is worth this much until open_until
     int prior_hot = 6;               // rate x4 per 100 rounds from which a tile is preloaded as a spawner
     int queen_nest_max_start = 10;   // a queen that starts longer is a prisoner: legacy play
     int prisoner_release_len = 0;    // ...until it is this short (0 = never)
@@ -311,6 +459,7 @@ struct Profile {
     int soon_max = 6;
     int soon_wait = 3;              // a tile due this many rounds after we could reach it is still a target (we wait beside it)
     bool queen_berth = true;        // ...and never step onto a tile beside it (hard rule, feeders too)
+    int queen_berth_dist = 1;       // ...within this many steps of her head; 2: 31-41 on nine maps and no fewer queens shut in (19 v 17)
     // Her flight and reach rule allow every hunter queen_reach_bonus steps
     // more (a pearl on its way) and up to queen_max_burst paid steps (was 3:
     // an 8-long killed ours from 8 steps). V the hunter sparring bot H4
@@ -339,6 +488,14 @@ struct Profile {
     double walk_short_penalty = 20000.0;
     // A growth split needs this long a walk on for the child (0: off).
     int split_child_walk = 0;
+    // ...and this long a walk on for the part that stays (0: off).
+    // The walk grows on the pearls it steps on, and a dead end beside our
+    // own body is a way on through the shed (main.cpp walk_depth).
+    // Both off: on Tower Defense they halve the heads lost after a split
+    // again (18 -> 7 a game) but hold back a third of the growth splits;
+    // 19-29 v the bot without them, 25-23 v the one before (it: 33-15).
+    int split_parent_walk = 0;
+    bool walk_growth = false;
     // The crown beacon goes out on every turn, not only turns that reach the
     // general move; our queen's reports are relayed up to queen_max_hops.
     // 2: every dragon sends it on every turn (v137: 24-78 v the top three
@@ -355,16 +512,24 @@ struct Profile {
     bool split_champion = true;
     int queen_alive_age = 30;
     // 10 alone 51-51 v v141; with the leash 58-44.
-    int standby_min_len = 10;         // with the queen heard, only a dragon this long stands as champion (the rest feed her)
+    int standby_min_len = 10;        // with the queen heard nobody else stands as champion: long dragons feed her first (10 before)
     bool enemy_intel = true;
     int intel_memory = 25;           // rounds a length estimate is trusted
-    bool intel_trust_sight = true;   // an enemy wholly in view keeps the length we see
-    int intel_len_age = 3;           // rounds a longer length from an earlier sighting outlives a partial one
+    bool intel_trust_sight = false;   // an enemy wholly in view keeps the length we see
+    int intel_len_age = 1000;           // rounds a longer length from an earlier sighting outlives a partial one
+    // The five knobs above (trade_guard_max_len 4, strike_count_paid, strike_feeder_free
+    // off, strike_sure_len, intel_len_age 3 / intel_trust_sight) cut long-on-short
+    // rams 167 -> 13 per 88 games but every combination lost to v147 in self-play
+    // (40-47, 37-51, 38-50, 38-50, 35-53): with them we start 26 head-to-heads a
+    // game instead of 41. Left at the v147 values.
     // Trade strike (5t): land on any enemy head this turn's free steps plus
     // paid steps reach, when what it is worth beats what we lose:
     // their length - ours, half the drops for whoever is nearer them, their
     // queen, their longest late on, a head near our queen.
     bool trade_strike = true;
+    // Any dragon but our queen lands on their queen's head when this turn's
+    // free and paid steps (down to 2 long) reach it (main.cpp, before 5t).
+    bool queen_kill = true;
     // Excursion: a worker with none of the pearls in sight to itself walks the
     // real way (known map) towards the rich ground (ladder spawn rate at least
     // rich_frac of the best), rich_pull per step, until rich_until. Tower
@@ -394,14 +559,15 @@ struct Profile {
     bool trade_drop_guard = true;   // count reported heads near the drops; drops not ours count as a full loss; retire the old 5b strike
     int trade_strike_max_steps = 8;
     double trade_min_gain = 2.0;
+    double trade_supported_gain = 0.0;  // the bar for a strike with more of our heads than theirs within 3 of it (= trade_min_gain: off); 0: 73-63, v H4 45-23 (off 40-28), head-to-heads started 8.8 v 6.6 a game; 1.0: 72-64, 41-27
     int trade_endgame_round = 380;   // from here their longest is worth its length again
     double trade_queen_value = 40.0;
     double trade_guard_value = 12.0; // an enemy head within queen_guard_reach of our queen
-    int trade_guard_max_len = 4;     // ...only for a dragon this short (0 = any)
-    bool strike_count_paid = true;  // sprint segments paid on the way to a trade strike count as lost
-    bool strike_sure_len = true;     // the strike counts the enemy's visible length; shared reports only when 2 rounds fresh and in place
-    bool strike_feeder_free = false;  // a feeder's own length costs nothing in a trade strike
-    int queen_room_need = 6;         // teammates never take a step that leaves our queen fewer free tiles than this (0 = off)
+    int trade_guard_max_len = 0;     // ...only for a dragon this short (0 = any)
+    bool strike_count_paid = false;  // sprint segments paid on the way to a trade strike count as lost
+    bool strike_sure_len = false;     // the strike counts the enemy's visible length; shared reports only when 2 rounds fresh and in place
+    bool strike_feeder_free = true;  // a feeder's own length costs nothing in a trade strike
+    int queen_room_need = 0;         // teammates never take a step that leaves our queen fewer free tiles than this (0 = off)
     // Guards: up to queen_guards short dragons near our queen keep
     // queen_guard_dist from her, and go to meet an enemy head that comes near.
     // Torpedo, blitz, shed tiers: each even alone v v139 (37-31, 35-33, 33-35 in 68),
@@ -442,8 +608,38 @@ struct Profile {
     bool free_sprint_champion = false;  // free-step eating for the champion where free_sprint is off
     int champ_elect_round = 420;
     int feed_round = 440;
+    // Grow phase (main.cpp 2b; 0: off): from grow_round a dragon of
+    // grow_min_len or more is the champion and stops splitting, and one
+    // dragon in grow_feed_one_in (by id) feeds it; everyone from feed_round.
+    // One in 4 from 280, 12 games a map v the build without (self-play):
+    // wins even (83-85) with the team total kept, the longest at r400 / r499
+    // Around UNSW 21 v 17 / 39 v 28, Australia 16 v 13 / 35 v 27, Schooltime
+    // 30 v 24 (from 200: 35 v 28), Default 12 v 8, Trauma 12 v 9; nothing on
+    // weakhold and Autarky. One in 2: longer at r400 (UNSW 26 v 17) but the
+    // total falls 10-40% and the longest at r499 with it (34 v 43).
+    int grow_round = 0;              // -1: off, and long_value_rule leaves it off
+    int grow_feed_one_in = 4;
+    int grow_min_len = 8;
+    // Long-dragon value of an identified map sets grow_round where the
+    // profile leaves it 0 (MapStrategy::long_value): a long dragon pays where
+    // it is hard to find (open water, a heavy maze or a big map) and where
+    // pearls are scarce. Value 0.72+ grows from 200, 0.45+ from 280, less: off.
+    // Off: with it the longest is longer at r400 (Schooltime 35 v 28,
+    // Slithery 59 v 51, Around UNSW 20 v 15) but not at r499, and 156 games
+    // on 13 maps v the build without went 64-92 (Islands 2-10, weakhold
+    // 2-10, Slithery 3-9, Schooltime 4-8).
+    bool long_value_rule = false;
     int champ_memory_rounds = 60;
     int feed_die_dist = 3;
+    // Aggression gauge (main.cpp 2b): the queen's beacon says whether enemy
+    // heads have been within gauge_radius of her in the last gauge_memory
+    // rounds; from gauge_from a hostile team keeps its drones and lets her
+    // grow uncrowned in the nest, a quiet one crowns and feeds as usual.
+    int gauge_radius = 6;            // 0: off. 6 / memory 30 / from 300: 40-32 v without (weakhold 6-0), v H4 38-10 (without 37-11); 10 / 60: 38-34; from 150: 31-41
+    int gauge_memory = 30;
+    int gauge_from = 300;
+    int feed_quiet_radius = 0;       // no feeding with an enemy head seen within this many steps of us or the champion (0: off)
+    int feed_quiet_age = 20;         // ...in this many rounds
     // Flee (main.cpp 3b): a dragon this long (not feeding) pays
     // flee_weight x (5 - d)^2 per visible enemy head
     // within 4 tiles of where it would step. 0: off.
@@ -501,7 +697,7 @@ struct Profile {
     // Fan-out: heads steer away from nearby allied heads (main.cpp 6c).
     // Packs of our own small dragons boxing each other in were a third of
     // our deaths (4 games); it was on for Trauma only.
-    bool fan_out = true;
+    bool fan_out = true;  // off 2026-10-08: 39-25 v on over 64 games (we start more of the trades: 1013 v 909), v H4 26-22 either way
 
     // Look-ahead (lookahead.hpp): search our own next moves as deep as the
     // time allows, and add weight x the best line's value to each move.
@@ -565,7 +761,7 @@ struct Profile {
     // regions seen empty (Devil's starting box). 0 turns it off.
     double value_pull = 600.0;
     int value_zone = 4;  // ...only this far or more from any such ground (a dead zone)
-    int king_from_round = 100;           // crown + beacon from here (endgame champion from 380 regardless)
+    int king_from_round = 250;           // crown + beacon from here (endgame champion from 380 regardless). 100: a 16-long King by r180 of a 12-unit team that never grew (Autarky v larp); 250 v 100: 70-62, v H4 50-18 against 45-23
     // Shorter dragons are never crowned. At most split_len_mid: workers split
     // at that length, so at 8 almost no dragon ever got long enough and there
     // was no King (longest 5-10 from r200 to r400 on half the maps).
@@ -715,14 +911,29 @@ public:
         just_identified_ = false;
         just_lost_ = false;
         if (!initialised_) init(ct, game);
-        if (state_ != State::Failed) detect(ct);
+        if (state_ != State::Failed && !learned_) detect(ct);
+        if (state_ == State::Failed && !learned_ && general_profile().learn_plan_weight > 0) start_learning(ct, game);
+        if (learned_) learn(ct);
         if (state_ == State::Known) {
             observe(ct);
             plan(ct);
         }
     }
 
+#ifdef LONG_GROW
+    // Experiment build: the grow phase starts at LONG_GROW on every map.
+    Profile const& profile() const {
+        static Profile t;
+        t = *active();
+        t.grow_round = LONG_GROW;
+#ifdef LONG_ONE_IN
+        t.grow_feed_one_in = LONG_ONE_IN;
+#endif
+        return t;
+    }
+#else
     Profile const& profile() const { return *active(); }
+#endif
     // The profile detection picked (map profile or general), ignoring the macro model.
     Profile const& base_profile() const { return *profile_; }
     // Macro model (main.cpp, macro_classifier.hpp): a blended profile that
@@ -828,7 +1039,7 @@ public:
 
         if (map_known() && active()->plan_weight > 0 && target_ >= 0) {
             int const g = goal_dist_[map_.idx(land.x, land.y)];
-            bonus -= active()->plan_weight * std::min(g, 60);
+            bonus -= active()->plan_weight * active()->plan_gain * std::min(g, 60);
         }
 
         // Short dragons are hunters, unless they are all the team has left.
@@ -849,6 +1060,46 @@ public:
     }
 
     int target() const { return target_; }
+    // Learned map: the symmetries still standing (0 on a known map, whose
+    // symmetry is given), a teammate's word on it, and the image of a tile
+    // (where the enemy's counterpart of anything of ours is).
+    // Rich ground heard of or seen (learned maps): windows with many spawner tiles.
+    void hear_rich(Position p, int count) {
+        if (!learned_ || count <= 0) return;
+        for (auto& r : rich_) {
+            if (std::abs(r.x - p.x) <= 3 && std::abs(r.y - p.y) <= 3) { if (count > r.count) r = {p.x, p.y, count}; return; }
+        }
+        if (rich_.size() < 12) { rich_.push_back({p.x, p.y, count}); return; }
+        auto weakest = std::min_element(rich_.begin(), rich_.end(), [](Rich const& a2, Rich const& b2) { return a2.count < b2.count; });
+        if (weakest->count < count) *weakest = {p.x, p.y, count};
+    }
+    bool learning() const { return learned_; }
+    int rich_count() const { return int(rich_.size()); }
+    void rich_at(int k, Position& p, int& count) const { p = Position(rich_[k].x, rich_[k].y); count = rich_[k].count; }
+    float rich_value(int t) const {
+        float best = 0.f;
+        int const x = t % map_.w, y = t / map_.w;
+        for (auto const& r : rich_) {
+            int dx = std::abs(r.x - x), dy = std::abs(r.y - y);
+            dx = std::min(dx, map_.w - dx);
+            dy = std::min(dy, map_.h - dy);
+            if (std::max(dx, dy) <= 3) best = std::max(best, std::min(0.8f, float(r.count) / 20.f));
+        }
+        return best;
+    }
+    // Learned map: counts up every time new kelp or a portal changes the layout.
+    int layout_version() const { return layout_version_; }
+    int symmetry_mask() const { return learned_ ? sym_mask_ : 0; }
+    void hear_symmetry(int mask) {
+        if (!learned_ || (sym_mask_ & mask) == 0 || (sym_mask_ & mask) == sym_mask_) return;
+        sym_mask_ &= mask;
+        sym_changed_ = true;
+    }
+    Position enemy_mirror(Position p) const {
+        if (!map_known() || (learned_ && (sym_mask_ & (sym_mask_ - 1)) != 0)) return Position(-1, -1);
+        Point const q = map_.mirror(p.x, p.y);
+        return Position(q.x, q.y);
+    }
     // Walking distance from the enemy's spawns to p (-1 if unknown).
     // Which team letter holds the map file's team 0: 1 = A, 0 = B, -1 = not
     // known for sure (a split child that has neither seen an original
@@ -980,6 +1231,154 @@ private:
             if (mapdb::kMaps[i].w == w && mapdb::kMaps[i].h == h) candidates_[num_candidates_++] = i;
         }
         if (num_candidates_ == 0) state_ = State::Failed;
+#ifdef BLIND_TEST
+        num_candidates_ = 0;
+        state_ = State::Failed;  // test build: every map is unseen
+#endif
+    }
+
+    // --- The learned map (Profile::learn_plan_weight) ----------------------
+    // One edge of a tile as the engine shows it: 0 open, 1 kelp, 2 portal.
+    bool learn_edge(int x, int y, bool north, int type, int pid) {
+        int const t = detail::wrap(y, l_info_.h) * l_info_.w + detail::wrap(x, l_info_.w);
+        int const code = l_edges_[t] - '0';
+        int n = code % 3, w = code / 3;
+        int& slot = north ? n : w;
+        bool changed = false;
+        if (slot != type) { slot = type; l_edges_[t] = char('0' + n + 3 * w); changed = true; }
+        if (type == 2) {
+            int const px = t % l_info_.w, py = t / l_info_.w;
+            char const side = north ? 'N' : 'W';
+            bool have = false;
+            for (auto const& p : l_ports_) have |= p.x == px && p.y == py && p.side == side;
+            if (!have) { l_ports_.push_back({int8_t(px), int8_t(py), side, int16_t(pid)}); changed = true; }
+        }
+        return changed;
+    }
+    bool learn_tiles(Controller const& ct) {
+        bool changed = false;
+        for (auto const& tile : ct.get_tiles()) {
+            Position const p = tile.get_position();
+            for (int d = 0; d < 4; ++d) {
+                auto const& e = tile.get_edge(detail::dir_from_index(d));
+                int const type = e.is_portal() ? 2 : (!e.is_passable() ? 1 : 0);
+                int const pid = type == 2 ? int(e.get_portal_id()) : -1;
+                // N and W belong to this tile; S is the north side of the
+                // tile below, E the west side of the tile to the right.
+                if (d == 0) changed |= learn_edge(p.x, p.y, true, type, pid);
+                else if (d == 3) changed |= learn_edge(p.x, p.y, false, type, pid);
+                else if (d == 2) changed |= learn_edge(p.x, p.y + 1, true, type, pid);
+                else changed |= learn_edge(p.x + 1, p.y, false, type, pid);
+            }
+        }
+        l_info_.edges = l_edges_.c_str();
+        l_info_.num_portals = int(l_ports_.size());
+        l_info_.portals = l_ports_.data();
+        // Symmetry: a map is a rotation by 180 degrees or a reflection. A
+        // tile in sight whose image under one of the three has been seen
+        // with other edges rules that one out.
+        int mask = sym_mask_;
+        for (auto const& tile : ct.get_tiles()) {
+            Position const p = tile.get_position();
+            int const t = p.y * l_info_.w + p.x;
+            l_seen_[t] = 1;
+            for (int k = 0; k < 3; ++k) {
+                if (!(mask >> k & 1)) continue;
+                Point const m = mirror_by(k, p.x, p.y);
+                int const mi = m.y * l_info_.w + m.x;
+                if (mi == t || !l_seen_[mi]) continue;
+                for (int d = 0; d < 4; ++d) {
+                    bool const flip = k == 0 || (k == 1 ? (d == 0 || d == 2) : (d == 1 || d == 3));
+                    if (l_edge(p.x, p.y, d) != l_edge(m.x, m.y, flip ? d ^ 2 : d)) { mask &= ~(1 << k); break; }
+                }
+            }
+        }
+        if (mask != 0 && mask != sym_mask_) { sym_mask_ = mask; sym_changed_ = true; }
+        return changed;
+    }
+    // Image of (x, y) under symmetry k: 0 rotation, 1 reflection top-bottom
+    // ('Y'), 2 reflection left-right ('X').
+    Point mirror_by(int k, int x, int y) const {
+        return {k == 1 ? x : l_info_.w - 1 - x, k == 2 ? y : l_info_.h - 1 - y};
+    }
+    // Edge type on side d (0 N, 1 E, 2 S, 3 W) of a tile of the learned map.
+    int l_edge(int x, int y, int d) const {
+        int const w = l_info_.w, h = l_info_.h;
+        if (d == 0) return (l_edges_[y * w + x] - '0') % 3;
+        if (d == 3) return (l_edges_[y * w + x] - '0') / 3;
+        if (d == 2) return (l_edges_[detail::wrap(y + 1, h) * w + x] - '0') % 3;
+        return (l_edges_[y * w + detail::wrap(x + 1, w)] - '0') / 3;
+    }
+    // The symmetry in force: the first still standing (rotation, then
+    // top-bottom, then left-right: 18 of the 22 ladder and old maps rotate).
+    void apply_symmetry() {
+        int const k = (sym_mask_ & 1) ? 0 : (sym_mask_ & 2) ? 1 : 2;
+        l_info_.symmetry = "RYX"[k];
+        int const n = l_info_.w * l_info_.h;
+        mirror_.assign(n, 0);
+        for (int t = 0; t < n; ++t) {
+            Point const q = mirror_by(k, t % l_info_.w, t / l_info_.w);
+            mirror_[t] = q.y * l_info_.w + q.x;
+        }
+        // The planner is not given their side (away_ stays empty): on a
+        // guess its sides and contest ground were wrong on every map that
+        // does not rotate (Schooltime: 64 pearls by r100 to 254 without),
+        // and once certain it was level at best (Default 34 v 51). The
+        // symmetry is for enemy_mirror(): where their counterpart of
+        // anything of ours is.
+        away_.clear();
+        sym_changed_ = false;
+    }
+    void start_learning(Controller const& ct, Game const& game) {
+        auto const [w, h] = game.get_map_size();
+        l_edges_.assign(std::size_t(w) * h, '0');
+        l_ports_.clear();
+        l_info_ = mapdb::MapInfo{"learned", "learned", w, h, 'R', l_edges_.c_str(), 0, nullptr, 0, nullptr, 0.f, 0};
+        l_seen_.assign(std::size_t(w) * h, 0);
+        sym_mask_ = 7;
+        learn_tiles(ct);
+        learned_ = true;
+        identify(ct, l_info_);
+        // An original dragon stands on its spawn: that is home, and its
+        // image is where the enemy's counterpart started.
+        if (round_ <= 1) home_.push_back({ct.get_position().x, ct.get_position().y});
+        apply_symmetry();
+        walk_from(home_, home_walk_, true);
+        walk_from(away_, away_walk_, true);
+        l_profile_ = general_profile();
+        l_profile_.name = "learned";
+        l_profile_.plan_weight = l_profile_.learn_plan_weight;
+        // The building blocks the hand-made map profiles share, as switches
+        // for the learned map (what the known maps get by name).
+        if (l_profile_.learn_known_base) {  // known_base(): long dragons keep off enemy heads, no panic split, no trading the last pair
+            l_profile_.head_contact_penalty = 9000.0;
+            l_profile_.head_near_fraction = 0.2;
+            l_profile_.head_contact_min_len = 4;
+            l_profile_.evasion_split = false;
+            l_profile_.kamikaze_min_units = 2;
+        }
+        if (l_profile_.learn_refill) {      // refill_spots(): Maze, Autarky, Tower Defense
+            l_profile_.fountain_pull = 2500.0;
+            l_profile_.fountain_gap = 12;
+        }
+        if (l_profile_.learn_pockets) {     // pocket_appetite(): Trauma, Islands
+            l_profile_.tunnel_min_pearls = 2;
+            l_profile_.tunnel_min_pearls_short = 1;
+            l_profile_.harpoon_min_pearls = 2;
+            l_profile_.room_harvest_min_pearls = 2;
+            l_profile_.tunnel_value = 12000.0;
+        }
+        profile_ = &l_profile_;
+    }
+    // New kelp or a new portal in sight: the move graph and what hangs on it.
+    void learn(Controller const& ct) {
+        bool const changed = learn_tiles(ct);
+        if (just_identified_ || (!changed && !sym_changed_)) return;
+        if (sym_changed_) apply_symmetry();
+        map_.load(l_info_);
+        ++layout_version_;
+        walk_from(home_, home_walk_, true);
+        walk_from(away_, away_walk_, true);
     }
 
     static bool tile_consistent(mapdb::MapInfo const& m, unswbc::Tile const& tile) {
@@ -1033,12 +1432,38 @@ private:
         }
     }
 
+    // How much a long dragon is worth on this map, 0..1: half how hard it is
+    // to find (open water: under 12% kelp edges; a heavy maze: over 21%; or
+    // simply big: 1500+ tiles), half how scarce pearls are (spawns per 100
+    // tiles a round, from the ladder priors; 1.3 or more counts as plenty).
+    static double long_value(mapdb::MapInfo const& m) {
+        auto unit = [](double v) { return std::clamp(v, 0.0, 1.0); };
+        double const kelp = m.kelp_density, area = static_cast<double>(m.w) * m.h;
+        double const hide = std::max({unit((0.12 - kelp) / 0.04), unit((kelp - 0.21) / 0.04), unit((area - 1500.0) / 1000.0)});
+        double scarce = 0.5;  // no priors: unknown
+        if (mapprior::Table const* t = mapprior::find(m.key)) {
+            long sum = 0;
+            for (int i = 0; i < t->n; ++i) sum += t->rate[i];
+            scarce = unit(1.3 - static_cast<double>(sum) / (4.0 * area));
+        }
+        return 0.5 * hide + 0.5 * scarce;
+    }
+
     void identify(Controller const& ct, mapdb::MapInfo const& m) {
         state_ = State::Known;
         just_identified_ = true;
         map_.load(m);
         Profile const* p = profile_for(m.key);
         profile_ = p ? p : &general_profile();
+        if (profile_->long_value_rule && profile_->grow_round == 0) {
+            double const v = long_value(m);
+            int const from = v >= 0.72 ? 200 : v >= 0.45 ? 280 : 0;
+            if (from > 0) {
+                tuned_ = *profile_;
+                tuned_.grow_round = from;
+                profile_ = &tuned_;
+            }
+        }
 
         int const n = m.w * m.h;
         seen_round_.assign(n, -1);
@@ -1111,6 +1536,113 @@ private:
                 for (int t : comp) pocket_id_[t] = -2;  // too big: not a pocket (but visited)
         }
         for (auto& f : pocket_id_) f = std::max(f, -1);
+        assign_opening(m);
+    }
+
+    // The opening book (Profile::open_zones): open_zone_ is this dragon's
+    // tile, or -1 (the queen, a split child, no priors).
+    void assign_opening(mapdb::MapInfo const& m) {
+        open_zone_ = open_home_ = -1;
+        Profile const& P = *profile_;
+        if (P.open_zones <= 0 || !has_prior_ || my_id_ <= 1) return;
+        int my_team = -1;
+        for (int i = 0; i < m.num_spawns; ++i)
+            if (m.spawns[i].id == my_id_) my_team = m.spawns[i].team;
+        if (my_team < 0) return;
+        int const n = m.w * m.h;
+        // Spawns a round within open_radius steps on foot of each tile.
+        std::vector<float> dens(n, 0.f);
+        std::vector<int> near, depth;
+        std::vector<int> mark(n, -1);
+        for (int t = 0; t < n; ++t) {
+            if (prior_[t] <= 0) continue;
+            near.assign(1, t);
+            depth.assign(1, 0);
+            mark[t] = t;
+            for (std::size_t i = 0; i < near.size(); ++i) {
+                dens[near[i]] += prior_[t];
+                if (depth[i] >= P.open_radius) continue;
+                for (int d = 0; d < 4; ++d) {
+                    int const nt = map_.next[near[i] * 4 + d];
+                    if (nt < 0 || mark[nt] == t || map_.edge_type[near[i] * 4 + d] == 2) continue;
+                    mark[nt] = t;
+                    near.push_back(nt);
+                    depth.push_back(depth[i] + 1);
+                }
+            }
+        }
+        std::vector<int> zones;
+        std::vector<char> off(n, 0);
+        float top = 0.f;
+        for (int k = 0; k < P.open_zones; ++k) {
+            int best = -1;
+            for (int t = 0; t < n; ++t)
+                if (!off[t] && dens[t] > 0 && (best < 0 || dens[t] > dens[best])) best = t;
+            if (best < 0) break;
+            if (k == 0) top = dens[best];
+            else if (dens[best] < P.open_min_share * top) break;
+            zones.push_back(best);
+            for (int t = 0; t < n; ++t) {
+                int dx = std::abs(t % m.w - best % m.w), dy = std::abs(t / m.w - best / m.w);
+                dx = std::min(dx, m.w - dx);
+                dy = std::min(dy, m.h - dy);
+                if (std::max(dx, dy) <= P.open_spacing) off[t] = 1;
+            }
+        }
+        std::vector<std::vector<int>> zdist(zones.size());
+        for (std::size_t z = 0; z < zones.size(); ++z)
+            walk_from({{zones[z] % m.w, zones[z] / m.w}}, zdist[z], true);
+        std::vector<int> ids, at;
+        for (int i = 0; i < m.num_spawns; ++i) {
+            if (m.spawns[i].team != my_team || m.spawns[i].id <= 1) continue;
+            ids.push_back(m.spawns[i].id);
+            at.push_back(map_.idx(m.spawns[i].x, m.spawns[i].y));
+        }
+        // Seats: one in a pocket (it holds one harvester), the rest shared
+        // by worth (largest remainder; cap + 1 on a second pass for anyone
+        // left over).
+        std::vector<int> seats(zones.size(), 0);
+        int open_n = int(ids.size());
+        double open_sum = 0.0;
+        for (std::size_t z = 0; z < zones.size(); ++z) {
+            if (pocket_id_[zones[z]] >= 0) { seats[z] = 1; --open_n; }
+            else open_sum += dens[zones[z]];
+        }
+        if (open_sum > 0 && open_n > 0) {
+            int left = open_n;
+            std::vector<double> rest(zones.size(), -1.0);
+            for (std::size_t z = 0; z < zones.size(); ++z) {
+                if (pocket_id_[zones[z]] >= 0) continue;
+                double const want = open_n * dens[zones[z]] / open_sum;
+                seats[z] = int(want);
+                rest[z] = want - seats[z];
+                left -= seats[z];
+            }
+            while (left-- > 0) {
+                std::size_t bz = 0;
+                for (std::size_t z = 1; z < zones.size(); ++z) if (rest[z] > rest[bz]) bz = z;
+                ++seats[bz];
+                rest[bz] = -1.0;
+            }
+        }
+        std::vector<int> given(ids.size(), -1), load(zones.size(), 0);
+        for (int extra = 0; extra <= 1; ++extra) {
+            for (;;) {
+                int bs = -1, bz = -1, bd = kFar;
+                for (std::size_t si = 0; si < ids.size(); ++si) {
+                    if (given[si] >= 0) continue;
+                    for (std::size_t z = 0; z < zones.size(); ++z) {
+                        if (load[z] >= seats[z] + extra) continue;
+                        if (zdist[z][at[si]] < bd) { bd = zdist[z][at[si]]; bs = int(si); bz = int(z); }
+                    }
+                }
+                if (bs < 0) break;
+                given[bs] = bz;
+                ++load[bz];
+            }
+        }
+        for (std::size_t si = 0; si < ids.size(); ++si)
+            if (ids[si] == my_id_ && given[si] >= 0) open_zone_ = open_home_ = zones[given[si]];
     }
     static constexpr int kPocketMax = 32;
 
@@ -1281,7 +1813,8 @@ private:
                 float const window = float(std::min(round_ + eta, active()->prior_window));
                 return std::max(pocket, std::min(0.9f, 1.f - std::exp(-prior_[t] * window)));
             }
-            return pocket > 0 ? pocket : unseen_prior();
+            if (pocket > 0) return pocket;
+            return learned_ && !rich_.empty() ? std::max(unseen_prior(), rich_value(t)) : unseen_prior();
         }
         if (pearl_[t]) return round_ - seen_round_[t] <= 20 ? 1.f : 0.7f;
         int const arrive = round_ + eta;
@@ -1303,6 +1836,18 @@ private:
         int const h_idx = map_.idx(head.x, head.y);
         bfs(h_idx, head_dist_, true);
 
+        // Opening book: straight to our own zone.
+        if (open_zone_ >= 0) {
+            if (round_ >= P.open_until || head_dist_[open_zone_] <= P.open_arrive) {
+                open_zone_ = -1;  // there (open_home_ keeps us in the zone until open_until)
+            } else if (head_dist_[open_zone_] < kFar) {
+                target_ = open_zone_;
+                last_target_ = target_;
+                bfs(target_, goal_dist_, false);
+                return;
+            }
+        }
+
         // Visible allies claim the pearls they are closer to.
         std::vector<Position> allies;
         // Pockets holding one of our heads with a lower id: that one farms it.
@@ -1322,6 +1867,8 @@ private:
             if (value_[t] > 0 && P.fountain_bias > 0) value_[t] *= 1.f + float(P.fountain_bias) * spawn_rate(t);
         }
 
+        bool const scout = learned_ && P.learn_sector != 1.0 && my_id_ > 1;
+        double const sc_a = my_id_ * 2.39996323, sc_x = std::cos(sc_a), sc_y = std::sin(sc_a);
         double best = 0.0;
         int best_t = -1;
         for (int t = 0; t < n; ++t) {
@@ -1379,6 +1926,18 @@ private:
                 v *= P.late_arrival_value;
             if (pocket_id_[t] >= 0 && std::find(taken_pockets.begin(), taken_pockets.end(), pocket_id_[t]) != taken_pockets.end())
                 v *= P.pocket_crowd;
+            if (open_home_ >= 0 && round_ < P.open_until) {
+                int dx = std::abs(x - open_home_ % map_.w), dy = std::abs(y - open_home_ / map_.w);
+                dx = std::min(dx, map_.w - dx);
+                dy = std::min(dy, map_.h - dy);
+                if (std::max(dx, dy) > P.open_spacing) v *= P.open_away;
+            }
+            if (scout && spawner_[t] < 0) {
+                int dx = x - head.x, dy = y - head.y;
+                if (dx > map_.w / 2) dx -= map_.w; else if (dx < -map_.w / 2) dx += map_.w;
+                if (dy > map_.h / 2) dy -= map_.h; else if (dy < -map_.h / 2) dy += map_.h;
+                if (dx * sc_x + dy * sc_y >= 0.5 * std::sqrt(double(dx * dx + dy * dy))) v *= P.learn_sector;
+            }
             if (t == last_target_) v *= 1.15;  // stickiness against dithering
             double const score = v / (d + 3.0);
             if (score > best) { best = score; best_t = t; }
@@ -1407,6 +1966,7 @@ private:
     bool my_letter_a_ = true;
     bool side_known_ = false;
     Profile const* profile_ = &general_profile();
+    Profile tuned_;  // the map's profile with grow_round from long_value()
     Profile const* macro_ = nullptr;
     bool macro_everywhere_ = false;
     Profile const* active() const {
@@ -1434,6 +1994,18 @@ private:
     bool has_prior_ = false;
     int target_ = -1;
     int last_target_ = -1;
+    bool learned_ = false;
+    int layout_version_ = 0;
+    struct Rich { int x, y, count; };
+    std::vector<Rich> rich_;
+    std::vector<uint8_t> l_seen_;
+    int sym_mask_ = 7;  // symmetries not yet ruled out: bit 0 rotation, 1 top-bottom, 2 left-right
+    bool sym_changed_ = false;
+    std::string l_edges_;
+    std::vector<mapdb::PortalEdge> l_ports_;
+    mapdb::MapInfo l_info_{};
+    Profile l_profile_;
+    int open_zone_ = -1, open_home_ = -1;
 };
 
 }  // namespace mapstrat

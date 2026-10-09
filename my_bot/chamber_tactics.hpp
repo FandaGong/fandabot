@@ -298,6 +298,8 @@ bool tail_can_leave(Controller const& ct, World const& world, Position const* bo
     return false;
 }
 
+inline bool g_tip_keep2 = true;  // at a tunnel tip never leave a 3-long head (Profile::tip_keep2)
+
 // full/full_n: our whole body when known beyond sight (from our trail), else
 // full_n is 0 and body/nb (what we traced) is all we know.
 template <class World>
@@ -352,11 +354,17 @@ Decision harpoon(Controller const& ct, World const& world, Chamber const& c, Pos
     // way out: until then shed the tail end, 2 at a time (a piece born in
     // the open lives, one born in the far dead end is the price), until the
     // whole body is in sight and its tail stands clear.
+    // A long dragon (kLongHarpoon or more) always splits at the head: its
+    // tail is never all in sight, and shedding it 2 at a time went on every
+    // turn (Portals v calc: a 49-long champion at a tube's tip from round
+    // 486 was 23 long at round 499 and lost on length). The head is the
+    // price, once; the body leaves whole.
+    constexpr int kLongHarpoon = 8;
     int child = len - 2;
     if (nb < len) {
-        child = 2;  // tail out of sight: shed it
+        if (len < kLongHarpoon) child = 2;  // tail out of sight: shed it
     } else if (!tail_can_leave(ct, world, body, len, min_pit_pearls)) {
-        child = 2;
+        child = len >= kLongHarpoon ? len - 2 : 2;
         for (int k = 2; k <= len - 4; ++k) {
             if (tail_can_leave(ct, world, body, len - k, min_pit_pearls, len)) {
                 child = k;  // the smallest rear part whose removal clears our tail
@@ -364,6 +372,20 @@ Decision harpoon(Controller const& ct, World const& world, Chamber const& c, Pos
             }
         }
     }
+    // Never a head of 3: it cannot split again and dies with a segment more
+    // than it need (weakhold's edge tunnels: in 2 long, three pearls, tail
+    // out of sight at the tip, so 2 were shed and the head died 3 long).
+    // (Only at the tip, with no step left: a 3-long head with pearls still
+    // ahead eats on and sheds again; without that Prisoners Dilemma's lane
+    // dragon went 0-12.)
+    bool tip = true;
+    for (Direction d : Direction::get_direction_list()) {
+        Position x;
+        if (step(world, body[0], d, x) != 1) continue;
+        Tile const* t = ct.get_tile(x);
+        if (!t || !t->get_dragon()) tip = false;
+    }
+    if (g_tip_keep2 && tip && len - child == 3) child = len - 2;
     if (len - child < 2 || !ct.can_split(child)) child = len - 2;
     if (!ct.can_split(child)) return r;
     r.kind = Decision::SPLIT;
@@ -422,24 +444,28 @@ bool harpoon_entry_ok(Controller const& ct, World const& world, Position head, P
 // from the rest of the map in a region of at most CHAMBER_MAX tiles.
 template <class World>
 bool in_pocket(Controller const& ct, World const& world, Position head) {
-    // Radius 7: the far corner of a CHAMBER_MAX-tile room is 6 from its door.
-    for (int dy = -7; dy <= 7; ++dy) {
-        for (int dx = -7 + std::abs(dy); dx <= 7 - std::abs(dy); ++dx) {
-            if (dx == 0 && dy == 0) continue;
-            Position door = head;
-            for (int k = 0; k < std::abs(dx); ++k) door = door.add_dir(dx > 0 ? Direction::EAST : Direction::WEST);
-            for (int k = 0; k < std::abs(dy); ++k) door = door.add_dir(dy > 0 ? Direction::SOUTH : Direction::NORTH);
-            // A door stands in a gap: a tile open on all four sides never
-            // cuts a pocket off that a tile in the gap beside it does not
-            // (which is tested too). Skipping them spares a flood each; this
-            // test ran for every segment on a split turn (~60M CPU points on a
-            // long dragon, the turn limit being 100M).
-            int open_sides = 0;
-            for (Direction d : Direction::get_direction_list()) open_sides += !world.wall(door, d);
-            if (open_sides == 4) continue;
-            int pearls = 0;
-            if (analyze_chamber(ct, world, head, door, pearls) <= CHAMBER_MAX) return true;
-        }
+    // The door is a tile within 7 steps east-west plus north-south (the far
+    // corner of a CHAMBER_MAX-tile room is 6 from its door) that stands in a
+    // gap: a tile open on all four sides never cuts a pocket off that a
+    // tile in the gap beside it does not.
+    // Only a tile the flood reaches with no door at all, before it stops,
+    // can be one: with any other tile shut the flood runs the same way to
+    // the same end. Every tile of that diamond used to be tried, 112 floods
+    // for each of up to 24 segments on a split turn: 45-65M of the turn's
+    // 100M CPU points for a 14+ long dragon among walls, and with the room
+    // planner in the same turn it died of it.
+    Chamber reach;
+    int pearls = 0;
+    if (analyze_chamber(ct, world, head, Position(-1, -1), pearls, &reach) <= CHAMBER_MAX) return true;  // shut in as it is
+    int const w = unswbc::game->width, h = unswbc::game->height;
+    for (int i = 1; i < reach.n; ++i) {
+        Position const door = reach.tiles[i];
+        int const dx = std::abs(door.x - head.x), dy = std::abs(door.y - head.y);
+        if (std::min(dx, w - dx) + std::min(dy, h - dy) > 7) continue;
+        int open_sides = 0;
+        for (Direction d : Direction::get_direction_list()) open_sides += !world.wall(door, d);
+        if (open_sides == 4) continue;
+        if (analyze_chamber(ct, world, head, door, pearls) <= CHAMBER_MAX) return true;
     }
     return false;
 }

@@ -115,6 +115,8 @@ inline Profile devil() {
     // (82-54 and 75-61 on the 17 Devil ladder layouts).
     p.refuse_trade_weight = 0.0;
     p.spawn_priors = true;
+    // Planner pull x3: 6-2 and 7-1 (x2) v the build without.
+    p.plan_gain = 3.0;
     return p;
 }
 
@@ -152,6 +154,8 @@ inline Profile schooltime() {
     // No contest bonus: its rooms make the middle a trap (42-22, 84-44 off).
     p.contest_bonus = 0.0;
     p.spawn_priors = true;
+    // Supported strikes at the lower bar lost here (4-8 and 2-6 v v149; 8-4 / 6-6 without).
+    p.trade_supported_gain = p.trade_min_gain;
     return p;
 }
 
@@ -241,10 +245,11 @@ inline Profile trauma() {
 inline Profile prisoners_dilemma() {
     Profile p = general_profile();
     p.name = "prisoners-general";
-    // The lanes' dead ends are a treadmill (in 2 long, eat 2, split 2, the
-    // parent dies): only with 4 pearls in them. 11-9, queen alive 11 v 9.
-    p.tunnel_min_pearls = 4;
-    p.tunnel_min_pearls_short = 4;
+    // The lanes hold three quarters of the map's pearls. Asking for 4 pearls
+    // before going in (11-9 in self-play) kept us out of them altogether:
+    // 0 entries a game, nothing eaten for 100 rounds with 3 dragons left,
+    // 0-6 v the hunter H4 in every build since, and the same v calc on the
+    // server. With the general 3 / 2: 52 lane pearls a game, 8-8 v H4.
     // Server map (2026-10-02; a stale dilemma.map had shadowed this entry in
     // map_db, so the game ran unidentified): against that, identified with
     // general settings 10-0, with the planner and priors 7-3.
@@ -252,6 +257,8 @@ inline Profile prisoners_dilemma() {
     // a little higher late (the lane's every-round tiles sit in dead ends).
     p.smother_penalty = 0.0;
     p.soon_pearls = false;
+    // Supported strikes at the lower bar lost here twice (0-8, 0-8; bar 1.0: 8-0).
+    p.trade_supported_gain = p.trade_min_gain;
     return p;
 }
 
@@ -266,6 +273,8 @@ inline Profile stripes() {
     p.name = "stripes-no-queen";
     p.spawn_priors = true;
     p.queen_rules = false;
+    // Supported strikes at the lower bar lost here (4-8 and 2-6 v v149; 8-4 / 6-6 without).
+    p.trade_supported_gain = p.trade_min_gain;
     return p;
 }
 inline Profile ladder_new() {
@@ -289,13 +298,56 @@ inline Profile islands();
 inline Profile tower_defense() {
     Profile p = ladder_new();
     p.name = "tower-defense-excursion";
-    p.rich_pull = 3000.0;
+    // 9000 a step (was 3000): a pearl seen 10 tiles off on the box's ring
+    // out-bid 16 steps of excursion, the queen ate it, and the lone worker
+    // circled the box again: first head in the centre at round 78 in 13 of
+    // 20 games (38 is the walk). With 9000: round 38-40 in 20 of 20.
+    p.rich_pull = 9000.0;
+    return p;
+}
+// Refill spots: a tile seen refilling within 12 rounds (was 4) is a fountain
+// to come back to, pulled at 2500 a step (was 600, lost among the other
+// terms). Not in use: with it everywhere the ladder maps went 64-72
+// (Prisoners Dilemma 0-8, Queen of Spades 2-6); Maze 8-0 / 6-2 and Autarky
+// 7-1 / 5-3 on one seed set did not repeat on the next (6-6 each).
+inline void refill_spots(Profile& p) {
+    p.fountain_pull = 2500.0;
+    p.fountain_gap = 12;
+}
+inline Profile maze() {
+    Profile p = ladder_new();
+    p.name = "maze-refill";
+    refill_spots(p);
+    return p;
+}
+inline Profile autarky() {
+    Profile p = general_profile();
+    p.name = "autarky-refill";
+    refill_spots(p);
     return p;
 }
 inline Profile ladder_new_planner() {
     Profile p = ladder_new();
     p.name = "ladder-new-planner";
-    p.plan_weight = 450.0;
+    // 1500 a step (was 450): Australia 8-4 with 56 units at r100 (30 before:
+    // the team that did not find its portal sat at 20), Around UNSW 8-4.
+    p.plan_weight = 1500.0;
+    return p;
+}
+
+// Australia: the spawns are poor ground and the pearls are in two fields
+// and two portal pockets 20-35 steps off. With every starter naming the
+// nearest pocket the team was still round its spawn at r40; dev test 1 had
+// heads in both fields by r20 and held them (three server games: units at
+// r100 26-32 to their 50-52). The opening book sends each starter to its
+// own zone: v the build without, 22 games, 14-8 with units at r100 38 v 23,
+// pearls by r300 710 v 395, heads in the fields at r60 14-17 v 2-12. Not
+// Around UNSW or weakhold, whose starters stand on rich ground already
+// (pearls by r100 238 v 334 and 63 v 85 with it); Islands 4-2, not on yet.
+inline Profile australia() {
+    Profile p = ladder_new_planner();
+    p.name = "australia-opening";
+    p.open_zones = 6;
     return p;
 }
 
@@ -303,6 +355,9 @@ inline Profile islands() {
     Profile p = ladder_new_planner();
     p.name = "islands-pockets";
     pocket_appetite(p);
+    // The stronger pull of the other planner maps is mixed here (5-7, 3-9 in
+    // self-play, 7-1 v H4): the old weight.
+    p.plan_weight = 450.0;
     return p;
 }
 
@@ -330,6 +385,9 @@ inline Profile portals() {
     p.portal_blind_len = 999;
     // Free travel raced into the 2x2 portal rooms: 2-4 and 0-6 v v140.
     p.free_travel = false;
+    // No aggression gauge: feeding starts at 260 here, before the gauge
+    // does, and stopping it half-way lost (2-4, 1-5, 2-4).
+    p.gauge_radius = 0;
     return p;
 }
 
@@ -357,9 +415,13 @@ inline Profile const* profile_for(char const* key) {
         {"stripes", profiles::stripes},
         {"tower_defense", profiles::tower_defense},
         {"maze", profiles::ladder_new},
-        {"australia", profiles::ladder_new_planner},
+        {"australia", profiles::australia},
         {"around_unsw", profiles::ladder_new_planner},
         {"islands", profiles::islands},
+        // weakhold: priors and the planner. In server losses the opponents ate
+        // 30 open-ground pearls in rounds 50-99 to our 7 with equal units; with
+        // the planner we eat 22 there (9 without) and have 19 units at r100 (11).
+        {"weakhold", profiles::ladder_new_planner},
     };
     constexpr std::size_t n = sizeof(table) / sizeof(table[0]);
     static Profile cache[n];

@@ -350,7 +350,12 @@ class Controller {
     }
     // True if child_size segments can be split off this turn.
     bool can_split(int child_size) const {
-        return Constants::MIN_SIZE <= child_size && length - child_size >= Constants::MIN_SIZE && unit_count < unit_limit;
+        // The last two unit slots are the queen's (dragons 0 and 1): with the
+        // team at the limit she cannot divide, and a queen made 4 long by a
+        // pearl in her sealed 2x2 room died there (Schooltime v WeHaveQuizzes,
+        // 333 length to 98 and lost on the queen rule).
+        int const reserve = get_id() > 1 ? 2 : 0;
+        return Constants::MIN_SIZE <= child_size && length - child_size >= Constants::MIN_SIZE && unit_count < unit_limit - reserve;
     }
     // Splits child_size segments off the tail as a new dragon.
     // The child is those segments reversed, and takes its own turn later in
