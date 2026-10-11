@@ -5012,6 +5012,12 @@ int main() {
                     moves[i].hole = true;
                     continue;
                 }
+                // ...and takes no step deeper into one while another free step exists.
+                if (my_id <= 1 && round < 498 && non_portal_exits_now > 1 && queen_dead_end(nxt)) {
+                    moves[i].is_hard_invalid = true, moves[i].why = __LINE__;
+                    moves[i].hole = true;
+                    continue;
+                }
                 // Not into a one-wide corridor with a teammate's head coming the
                 // other way (P.corridor_head_on): walking it from the step, the
                 // first thing met before any junction is that head. Neither
@@ -6305,6 +6311,10 @@ int main() {
                     Tile const* nt = ct.get_tile(nx);
                     if (!nt || nt->get_dragon() || nx == head_pos) continue;
                     if (std::find(walked.begin(), walked.end(), nx) != walked.end()) continue;
+                    // The queen's body runs down no dead end, crowned or not. These free steps had no such
+                    // check: on Weakhold the crowned queen ran three tiles into the mouth of a dead-end
+                    // branch for its pearls, could only go deeper, and shed herself away (9 ladder games).
+                    if (my_id <= 1 && round < 498 && (queen_dead_end(nx) || queen_tube(nx, d))) continue;
                     bool near_enemy = false;
                     for (auto const& e : enemies)
                         if (e.is_head && torus_dist(nx.x, nx.y, e.pos.x, e.pos.y, map_w, map_h) <= 2) near_enemy = true;
