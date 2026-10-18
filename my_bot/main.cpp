@@ -2857,6 +2857,53 @@ int main() {
                     if (P.queen_yield) { king_near = a.pos; king_near_dir = a.dir; }
                 }
         }
+        // Clear the way (P.queen_clear): our queen in sight is boxed in (fewer than
+        // queen_clear_space free tiles reach her head) and my body is what boxes her
+        // (without it she has queen_clear_free or runs out of sight): I die on my own
+        // neck. Bodies go at once, so she has the room (and my drops) on her next turn;
+        // a second teammate that could free her sees me gone and lives. Head-on only
+        // (my head within 4 of hers): with my tail at her side I free a tile a turn.
+        if (P.queen_clear && our_queen_seen.x != -1 && round >= 1 && traced >= 2 &&
+            torus_dist(head_pos.x, head_pos.y, our_queen_seen.x, our_queen_seen.y, map_w, map_h) <= 4) {
+            auto flood = [&](bool without_me) -> int {
+                std::vector<Position> q{our_queen_seen};
+                std::vector<int> seen_t{to_idx(our_queen_seen.x, our_queen_seen.y, map_w)};
+                int free_n = 0;
+                for (std::size_t i = 0; i < q.size(); ++i) {
+                    Tile const* t = ct.get_tile(q[i]);
+                    if (!t) return 999;  // runs out of sight: open
+                    for (Direction d : Direction::get_direction_list()) {
+                        if (!t->get_edge(d).is_passable() || t->get_edge(d).is_portal() || g_macro.is_kelp(q[i], d)) continue;
+                        Position const n = wrap_pos(q[i].add_dir(d), map_w, map_h);
+                        int const ni = to_idx(n.x, n.y, map_w);
+                        if (std::find(seen_t.begin(), seen_t.end(), ni) != seen_t.end()) continue;
+                        Tile const* nt = ct.get_tile(n);
+                        if (!nt) return 999;
+                        if (DragonPart const* dp = nt->get_dragon(); dp && !(without_me && dp->get_id() == my_id)) continue;
+                        seen_t.push_back(ni);
+                        q.push_back(n);
+                        if (++free_n >= 40) return free_n;
+                    }
+                }
+                return free_n;
+            };
+            int const with_me = flood(false);
+            if (with_me < P.queen_clear_space && flood(true) >= P.queen_clear_free) {
+                bool cleared = false;
+                Position const neck = my_body[1];
+                for (Direction d : Direction::get_direction_list()) {
+                    if (wrap_pos(head_pos.add_dir(d), map_w, map_h) == neck) {
+                        g_site = 7700;
+                        ct.make_move(d);
+                        g_turn_steps = {d};
+                        finish_turn(ct);
+                        cleared = true;
+                        break;
+                    }
+                }
+                if (cleared) continue;
+            }
+        }
         // Ouroboros: late on and clearly ahead, the King stops hunting and
         // coils on its own tail to run the clock.
         bool const ouroboros = am_king && round >= P.ouroboros_from_round && g_enemy_max_len > 0 &&
@@ -4795,6 +4842,14 @@ int main() {
             }
             return 0;
         };
+        // A room (one door, a loop, all in sight) the room planner proves a way back out of after
+        // the step (room::entry_pearls >= 0): such a step is no dead end for the tunnel rules.
+        auto room_proven = [&](Position n) -> bool {
+            if (!P.rooms || am_king || turn_ms() > P.cpu_soft_ms) return false;
+            Position const q = wrap_pos(n, map_w, map_h);
+            if (!room::is_entry(ct, chamber_world, head_pos, q)) return false;
+            return room::entry_pearls(ct, chamber_world, room_body.data(), room_traced, my_len, q, P.room_harvest_min_pearls) >= 0;
+        };
         int safe_forward_move_count = 0;
 
         // Nothing of ours in sight: walk to the nearest fountain we know of.
@@ -4827,7 +4882,9 @@ int main() {
         // the opp maps 93%; general version was neutral elsewhere, c50).
         // Scouting pauses while an enemy head is in view (don't walk the
         // frontier into a trade).
-        bool const frontier_scout = g_strat.on_map("trophy");
+        // Everywhere (P.frontier_everywhere): Trolley Problem v aAah, our four starters sat by
+        // their spawn for 75 rounds (4 pearls to 41) with nothing in sight to pull them out.
+        bool const frontier_scout = g_strat.on_map("trophy") || P.frontier_everywhere;
         bool enemy_head_seen = false;
         for (auto const& e : enemies) enemy_head_seen |= e.is_head;
         // Dead zone: nothing that may hold pearls within value_zone steps
@@ -5012,12 +5069,6 @@ int main() {
                     moves[i].hole = true;
                     continue;
                 }
-                // ...and takes no step deeper into one while another free step exists.
-                if (my_id <= 1 && round < 498 && non_portal_exits_now > 1 && queen_dead_end(nxt)) {
-                    moves[i].is_hard_invalid = true, moves[i].why = __LINE__;
-                    moves[i].hole = true;
-                    continue;
-                }
                 // Not into a one-wide corridor with a teammate's head coming the
                 // other way (P.corridor_head_on): walking it from the step, the
                 // first thing met before any junction is that head. Neither
@@ -5180,7 +5231,7 @@ int main() {
                         if (!known && g_trenches.size() < 8) g_trenches.push_back({nxt, round});
                     }
                 }
-                if (fresh_child && !proven_trench && non_portal_exits_now > 1 && (safety.is_cul_de_sac || blind_tube(ct, nxt, dir))) {
+                if (fresh_child && !proven_trench && !room_proven(nxt) && non_portal_exits_now > 1 && (safety.is_cul_de_sac || blind_tube(ct, nxt, dir))) {
                     moves[i].is_hard_invalid = true, moves[i].why = __LINE__;
                     continue;
                 }
@@ -5218,7 +5269,11 @@ int main() {
                     moves[i].tunnel_pearls = std::max<double>(safety.pit_pearls, expected) +
                                              g_strat.pit_return_pearls(head_pos, dir, my_len);
                 }
-                if (safety.is_cul_de_sac && !pit_harvest && !outlives_game) {
+                // (Not a room the room planner has proven a way back out of: a 2x2 with a pearl
+                // or two and one door is a loop a short dragon laps and leaves. This tunnel rule
+                // refused those steps as one-wide dead ends without 4 pearls: 641 refused pearl
+                // steps in four games, the most of any rule after turning back.)
+                if (safety.is_cul_de_sac && !pit_harvest && !outlives_game && !room_proven(nxt)) {
                     double const tp = moves[i].tunnel_pearls;
                     bool const inside = non_portal_exits_now <= 1;  // the tube goes on: finish it
                     // A short dragon has less to lose: it goes in for tunnel_min_pearls_short.
@@ -5733,6 +5788,16 @@ int main() {
                 bool const blind_portal = moves[i].enters_portal && (!portal_landing_known || !ct.get_tile(nxt));
                 bool const coiled = moves[i].tail_ok || (moves[i].enters_portal && !blind_portal && coil < INF_DIST);
                 score = moves[i].flood_space * 10.0 + (coiled ? 40000.0 : 0.0);
+
+            // Drops are the champion's (P.feed_keep_off): a feeder steps on no pearl within
+            // feed_keep_off of the champion's head. Feeders died within 3 of it, and the next
+            // feeder on its way in ate those drops, grew, and died in turn: each round trip
+            // halved the pearls, and the champion got little of what the team gave up.
+            if (P.feed_keep_off > 0 && feeding && champ_head.x != -1) {
+                Tile const* pt = ct.get_tile(nxt);
+                if (pt && pt->has_pearl() && torus_dist(nxt.x, nxt.y, champ_head.x, champ_head.y, map_w, map_h) <= P.feed_keep_off)
+                    score -= 60000.0;
+            }
                 score -= 2500.0 * std::min(coil, 40);
                 if (moves[i].on_pearl) score += 5000.0;
                 if (blind_portal) score -= 50000.0;
@@ -5960,7 +6025,10 @@ int main() {
             }
             kelp_tip = open_sides == 0;
         }
-        int const shed = (P.min_shed && (queen_dragon || am_king || am_champion)) ? (kelp_tip ? my_len - 2 : own_beside >= 2 ? my_len - own_beside : 2)
+        // The queen always sheds the least that keeps her alive (P.queen_min_shed): boxed, she
+        // halved herself turn after turn (17 -> 9 -> 5 -> 3 on Athena, server, final build)
+        // where 2 off the tail stands her still just as well.
+        int const shed = (P.min_shed && (queen_dragon || am_king || am_champion)) || (P.queen_min_shed && queen_dragon) ? (kelp_tip ? my_len - 2 : own_beside >= 2 ? my_len - own_beside : 2)
                        : queen_dragon ? (round >= P.queen_stall_round ? 2 : my_len - queen_keep())
                        : am_king ? std::clamp(static_cast<int>(std::lround(my_len * P.king_eject_child_frac)), 2, std::max(2, my_len - 2))
                                  : my_len - 2;
@@ -6310,11 +6378,9 @@ int main() {
                     Position const nx = at.add_dir(d);
                     Tile const* nt = ct.get_tile(nx);
                     if (!nt || nt->get_dragon() || nx == head_pos) continue;
+                    if (P.feed_keep_off > 0 && feeding && champ_head.x != -1 && nt->has_pearl() &&
+                        torus_dist(nx.x, nx.y, champ_head.x, champ_head.y, map_w, map_h) <= P.feed_keep_off) continue;  // the champion's drops
                     if (std::find(walked.begin(), walked.end(), nx) != walked.end()) continue;
-                    // The queen's body runs down no dead end, crowned or not. These free steps had no such
-                    // check: on Weakhold the crowned queen ran three tiles into the mouth of a dead-end
-                    // branch for its pearls, could only go deeper, and shed herself away (9 ladder games).
-                    if (my_id <= 1 && round < 498 && (queen_dead_end(nx) || queen_tube(nx, d))) continue;
                     bool near_enemy = false;
                     for (auto const& e : enemies)
                         if (e.is_head && torus_dist(nx.x, nx.y, e.pos.x, e.pos.y, map_w, map_h) <= 2) near_enemy = true;

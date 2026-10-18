@@ -225,8 +225,9 @@ inline Profile trauma() {
     p.wingman = false;  // 2-10 once, 35-36 on ladder layouts: no gain
     // Champion from 280, feeding from 300: 78-62, 86-54 vs 320/340 (which
     // beat 360/380 42-26, 62-40).
-    p.champ_elect_round = 280;
-    p.feed_round = 300;
+    p.champ_elect_round = 180;
+    p.feed_round = 200;  // server v PP: 11 of 14 losses both queens alive, theirs longer (ours 16 v 31), our total 86 v 62
+    p.queen_crown_round = 180;
     // Old stepping onto countdowns here: the smother penalty and countdown
     // targets lost in self-play on the server map (1-3, 1-3, 0-4).
     p.smother_penalty = 0.0;

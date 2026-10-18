@@ -1,4 +1,5 @@
 #pragma once
+#include "mapspawn.hpp"
 // Map detection, full-map knowledge and strategy selection.
 //
 // Every dragon runs its own copy of this, so detection is repeated per dragon
@@ -147,7 +148,7 @@ struct Profile {
     // visited to their 95%).
     double plan_gain = 1.0;
     double fountain_bias = 0.0;        // extra value per unit spawn rate (fast-respawning tiles)
-    double enemy_side_value = 0.8256;
+    double enemy_side_value = 1.0;
     // Planner: tiles about equally far (walking) from both spawns are worth
     // up to 1 + contest_bonus until contest_until. Top-4 ladder series
     // (2026-09-30): they ate 1500-1750 pearls by r100 to our 800-1000,
@@ -284,10 +285,23 @@ struct Profile {
     // ...every dragon scouts its own way: unseen ground within 60 degrees of
     // its bearing (golden angle x id) is worth learn_sector times as much (1: off).
     double learn_sector = 1.0;
+    // Zones (known map): the reachable ground is cut into zone_count zones (the same in
+    // every process: farthest-point seeds by walking distance); from zone_from each
+    // non-queen dragon values its own zone (picked by id) zone_mult times as much.
+    // Against the top teams 36-55% of the map went unseen for 30 rounds (theirs 7-14%):
+    // every dragon took the nearest ground, nobody the far ground (0: off).
+    bool frontier_everywhere = true;  // with no pearl of ours in sight, walk to the nearest unseen / 60-round stale ground on every map
+    int spawn_check_min = 3;    // spawners seen before the look-alike check (0: off)
+    int spawn_check_pct = 30;   // ...rejected at this share off the map's beds
+    bool known_priors = true;  // ...and the map's pearl table
+    double known_plan_weight = 1500.0;  // planner on known maps without their own profile (0: off)
+    int zone_count = 0;
+    double zone_mult = 3.0;
+    int zone_from = 60;
     bool learn_tables = true;       // the tables built from a known map (pocket sizes, dead-end depth, corridor widths) are rebuilt from the learned one as it grows
     bool learn_known_base = false;   // the learned map plays with known_base()'s settings
-    bool learn_refill = false;       // ...with refill_spots()
-    bool learn_pockets = false;      // ...with pocket_appetite()
+    bool learn_refill = true;        // ...with refill_spots()
+    bool learn_pockets = true;       // ...with pocket_appetite()
     // ...finds are passed on (MSG_RICH on one turning beam, and the symmetry
     // on the same beam every other round): a window holding learn_rich_min
     // spawner tiles or more is rich ground; a dragon that has not seen it
@@ -298,6 +312,7 @@ struct Profile {
     int learn_queen_works = 2;
     int learn_queen_until = 6;
     int min_gap = 0;                 // a dead end with fewer tiles than this is never entered while there is another way on (0: off)
+    bool queen_min_shed = true;      // ...the queen alone sheds 2 (or what frees her own coil), not half
     bool min_shed = false;            // boxed in, the queen, a King or a champion sheds 2, not half or more (18-14, queen alive 19 v 14)
     bool queen_veto = false;          // no queen move ends within reach of an enemy head in sight if a step or standing still does not (main.cpp queen_veto)
     bool queen_room_veto = false;     // ...nor in a space with fewer tiles to walk on than her length + 3 (queen_space), when another step has more
@@ -631,6 +646,12 @@ struct Profile {
     bool long_value_rule = false;
     int champ_memory_rounds = 60;
     int feed_die_dist = 3;
+    // A teammate whose body boxes our queen in dies on its own neck to free her (main.cpp,
+    // user 2026-10-15): she has fewer than queen_clear_space free tiles, and
+    // queen_clear_free or more (or open water out of sight) without its body.
+    bool queen_clear = true;
+    int queen_clear_space = 4;
+    int queen_clear_free = 10;
     // Aggression gauge (main.cpp 2b): the queen's beacon says whether enemy
     // heads have been within gauge_radius of her in the last gauge_memory
     // rounds; from gauge_from a hostile team keeps its drones and lets her
@@ -651,6 +672,7 @@ struct Profile {
     // A feeder only dies for a champion reported within this many rounds
     // (60: as before; 15 went 50-46 vs the old bot, not adopted).
     int feed_report_age = 60;
+    int feed_keep_off = 3;            // feeders eat no pearl this near the champion's head (0: off)
     double feed_pull = 6000.0;         // score per tile closer to the champion
     // Trades (hunt_target): an up-trade needs the enemy trade_up_gain longer;
     // otherwise one of our heads must be within trade_pickup_reach of the drops
@@ -1226,6 +1248,9 @@ private:
         initialised_ = true;
         my_id_ = ct.get_id();
         auto const [w, h] = game.get_map_size();
+        spawn_w_ = w;
+        spawn_seen_.assign(static_cast<std::size_t>(w * h), 0);
+        spawn_list_.clear();
         num_candidates_ = 0;
         for (int i = 0; i < mapdb::kNumMaps; ++i) {
             if (mapdb::kMaps[i].w == w && mapdb::kMaps[i].h == h) candidates_[num_candidates_++] = i;
@@ -1397,6 +1422,15 @@ private:
     }
 
     void detect(Controller const& ct) {
+        // Spawners in sight (a countdown shows): a look-alike map with the same size and
+        // spawns but its own pearl beds (Troll Australia: 45% of its spawners are not
+        // Australia's) is told apart by them; real maps vary up to 17% (mapspawn.hpp).
+        for (auto const& tile : ct.get_tiles()) {
+            if (tile.get_pearl_time() < 0) continue;
+            Position const p = tile.get_position();
+            int const t = p.y * spawn_w_ + p.x;
+            if (spawn_w_ > 0 && t >= 0 && t < int(spawn_seen_.size()) && !spawn_seen_[t]) { spawn_seen_[t] = 1; spawn_list_.push_back(t); }
+        }
         int kept = 0;
         for (int c = 0; c < num_candidates_; ++c) {
             auto const& m = mapdb::kMaps[candidates_[c]];
@@ -1404,12 +1438,28 @@ private:
             for (auto const& tile : ct.get_tiles()) {
                 if (!tile_consistent(m, tile)) { ok = false; break; }
             }
+            if (ok && general_profile().spawn_check_min > 0 && int(spawn_list_.size()) >= general_profile().spawn_check_min) {
+                if (char const* bits = mapspawn::find(m.key)) {
+                    int off = 0;
+                    for (int t : spawn_list_) off += bits[t] != '1';
+                    if (off * 100 >= general_profile().spawn_check_pct * int(spawn_list_.size())) ok = false;
+                }
+            }
             if (ok) candidates_[kept++] = candidates_[c];
         }
         num_candidates_ = kept;
 
         if (num_candidates_ == 0) {
             just_lost_ = (state_ == State::Known);
+            state_ = State::Failed;
+            profile_ = &general_profile();
+            target_ = -1;
+            return;
+        }
+        // Ouroboros plays as an unseen map: the learned planner beat the known one 10-0
+        // in self-play, and the known build went 1-11 to 3-9 there on the server.
+        if (num_candidates_ == 1 && std::strcmp(mapdb::kMaps[candidates_[0]].key, "ouroboros") == 0) {
+            num_candidates_ = 0;
             state_ = State::Failed;
             profile_ = &general_profile();
             target_ = -1;
@@ -1455,6 +1505,19 @@ private:
         map_.load(m);
         Profile const* p = profile_for(m.key);
         profile_ = p ? p : &general_profile();
+        // A known map without a profile of its own (the 14 maps added after the
+        // Qualifier) plays the planner the learned maps play (known_plan_weight a
+        // step): identifying them had switched their planner off (0 on general).
+        if (!p && general_profile().known_plan_weight > 0) {
+            known_profile_ = general_profile();
+            known_profile_.name = "known-planner";
+            known_profile_.plan_weight = known_profile_.known_plan_weight;
+            // ...with the map's real pearl table (map_priors.hpp, from the server's map files):
+            // Trolley Problem v aAah our starters sat by spawn, 20 steps from a field that
+            // spawns every 2-12 rounds a tile, while theirs ran to it (4 pearls by r75 to 41).
+            known_profile_.spawn_priors = known_profile_.known_priors;
+            profile_ = &known_profile_;
+        }
         if (profile_->long_value_rule && profile_->grow_round == 0) {
             double const v = long_value(m);
             int const from = v >= 0.72 ? 200 : v >= 0.45 ? 280 : 0;
@@ -1512,6 +1575,7 @@ private:
         }
         walk_from(home_, home_walk_, true);
         walk_from(away_, away_walk_, true);
+        make_zones(profile_->zone_count);
         // Portal pockets: small regions (on foot) that a spawn reaches only
         // through a portal. (Big ones, like Trauma's maze, get seen anyway.)
         std::vector<Point> all = home_;
@@ -1938,6 +2002,7 @@ private:
                 if (dy > map_.h / 2) dy -= map_.h; else if (dy < -map_.h / 2) dy += map_.h;
                 if (dx * sc_x + dy * sc_y >= 0.5 * std::sqrt(double(dx * dx + dy * dy))) v *= P.learn_sector;
             }
+            if (my_zone_ >= 0 && round_ >= P.zone_from && zone_[t] == my_zone_) v *= P.zone_mult;
             if (t == last_target_) v *= 1.15;  // stickiness against dithering
             double const score = v / (d + 3.0);
             if (score > best) { best = score; best_t = t; }
@@ -1946,6 +2011,39 @@ private:
         target_ = best_t;
         last_target_ = best_t;
         if (target_ >= 0) bfs(target_, goal_dist_, false);
+    }
+
+    // Zones: farthest-point seeds over the walking graph (portals included), each
+    // reachable tile owned by its nearest seed. Deterministic: every process of the
+    // team cuts the same zones, and a dragon's id picks its own.
+    void make_zones(int Z) {
+        int const n = map_.w * map_.h;
+        zone_.assign(n, -1);
+        my_zone_ = -1;
+        if (Z <= 1 || my_id_ <= 1 || int(home_walk_.size()) != n) return;
+        std::vector<int> best(n, kFar), d2(n), queue(n);
+        int seed = -1;
+        for (int t = 0; t < n && seed < 0; ++t) if (home_walk_[t] < kFar || away_walk_[t] < kFar) seed = t;
+        for (int k = 0; k < Z && seed >= 0; ++k) {
+            std::fill(d2.begin(), d2.end(), kFar);
+            int head = 0, tail = 0;
+            d2[seed] = 0; queue[tail++] = seed;
+            while (head < tail) {
+                int const cur = queue[head++];
+                if (d2[cur] < best[cur]) { best[cur] = d2[cur]; zone_[cur] = k; }
+                for (int d = 0; d < 4; ++d) {
+                    int const nt = map_.next[cur * 4 + d];
+                    if (nt < 0 || d2[nt] != kFar) continue;
+                    d2[nt] = d2[cur] + 1;
+                    queue[tail++] = nt;
+                }
+            }
+            int far = -1, far_d = 0;
+            for (int t = 0; t < n; ++t) if (best[t] < kFar && best[t] > far_d) { far_d = best[t]; far = t; }
+            seed = far_d >= 3 ? far : -1;
+            zones_ = k + 1;
+        }
+        if (zones_ > 1) my_zone_ = int((unsigned(my_id_) * 2654435761u >> 16) % unsigned(zones_));
     }
 
     int torus(int x1, int y1, int x2, int y2) const {
@@ -1958,6 +2056,9 @@ private:
     bool shared_profile_ = false;
     bool just_identified_ = false;
     bool just_lost_ = false;
+    int spawn_w_ = 0;
+    std::vector<uint8_t> spawn_seen_;
+    std::vector<int> spawn_list_;
     int candidates_[mapdb::kNumMaps] = {};
     int num_candidates_ = 0;
     int my_id_ = 0;
@@ -1966,6 +2067,7 @@ private:
     bool my_letter_a_ = true;
     bool side_known_ = false;
     Profile const* profile_ = &general_profile();
+    Profile known_profile_;  // known map without a profile: the planner on (known_plan_weight)
     Profile tuned_;  // the map's profile with grow_round from long_value()
     Profile const* macro_ = nullptr;
     bool macro_everywhere_ = false;
@@ -1990,6 +2092,8 @@ private:
     std::vector<Point> home_, away_;
     std::vector<int> home_walk_, away_walk_, closed_, mirror_;
     std::vector<int> pocket_id_;  // portal pocket (its first tile), or -1
+    std::vector<int> zone_;
+    int zones_ = 0, my_zone_ = -1;
     std::vector<float> prior_;    // ladder spawn rate per tile (spawns per round), see map_priors.hpp
     bool has_prior_ = false;
     int target_ = -1;
